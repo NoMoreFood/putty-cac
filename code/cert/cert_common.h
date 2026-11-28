@@ -94,6 +94,7 @@ EXTERN BOOL cert_trusted_certs_only(CERT_SETCMD iCommand);
 EXTERN BOOL cert_allow_any_cert(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auto_load_certs(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auth_x509_enabled(CERT_SETCMD iCommand);
+EXTERN BOOL cert_provider_keys_first(CERT_SETCMD iCommand);
 EXTERN LPCSTR cert_ignore_cert_name(LPCSTR sValue);
 EXTERN BOOL cert_cmdline_parse(LPCSTR sCommand);
 EXTERN DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand));

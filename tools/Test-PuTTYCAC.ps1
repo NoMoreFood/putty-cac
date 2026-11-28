@@ -2178,8 +2178,12 @@ function Start-Pageant([string[]]$Arguments, [switch]$ClearSavedList) {
             -ErrorAction SilentlyContinue
     }
     $Config = Join-Path $script:Paths.Run ("pageant-{0}.conf" -f ([guid]::NewGuid().ToString('N')))
-    $ArgList = @('--openssh-config', $Config) + $Arguments
-    $Process = Start-Process -FilePath $script:Paths.Pageant -ArgumentList $ArgList -PassThru -WindowStyle Hidden
+
+    # Start-Process joins arguments unquoted; ArgumentList quotes paths and PKCS selectors with spaces
+    $StartInfo = [ProcessStartInfo]::new($script:Paths.Pageant)
+    $StartInfo.WindowStyle = [ProcessWindowStyle]::Hidden
+    foreach ($Arg in @('--openssh-config', $Config) + $Arguments) { [void]$StartInfo.ArgumentList.Add($Arg) }
+    $Process = [Process]::Start($StartInfo)
     $script:State.PageantProcesses.Add($Process) | Out-Null
 
     # Wait for Pageant to initialize and create config file
@@ -2392,6 +2396,55 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
     }
 }
 
+# Test that -providerkeysfirst lists certificate keys before regular Pageant keys
+function Test-PageantProviderOrder([object]$Case) {
+    if (-not $Case) {
+        Add-Result -Name 'PAGEANT-PROVIDERORDER' -Status 'Skip' `
+            -Detail 'No positive test certificate available for provider order test.'
+        return
+    }
+
+    $KeyPath = Join-Path $script:Paths.Run 'provider-order-ed25519'
+    try {
+        # OpenSSH only loads a private key file that is restricted to its owner
+        $SshKeyGen = Get-CommandPath (Join-Path $script:Paths.OpenSSH 'ssh-keygen.exe')
+        Remove-Item -LiteralPath $KeyPath, "$KeyPath.pub" -Force -ErrorAction SilentlyContinue
+        Invoke-Native -FilePath $SshKeyGen -ArgumentList @('-q', '-t', 'ed25519', '-N', '', '-f', $KeyPath) | Out-Null
+        Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($KeyPath, '/inheritance:r', '/grant:r',
+            "*$([WindowsIdentity]::GetCurrent().User.Value):F") | Out-Null
+        $RegularKey = Get-KeyId (Get-Content -LiteralPath "$KeyPath.pub" -Raw)
+
+        foreach ($First in $true, $false) {
+            $Flag = $First ? '-providerkeysfirst' : '-providerkeysfirstoff'
+            $Bridge = Start-Pageant -Arguments @($Flag, $Case.CertId) -ClearSavedList
+            try {
+                $env:SSH_AUTH_SOCK = $Bridge.Agent
+                Invoke-Native -FilePath $script:Paths.SshAdd -ArgumentList @('-q', $KeyPath) | Out-Null
+
+                # Provider keys can finish loading after Pageant starts listening
+                $Deadline = (Get-Date).AddSeconds(10)
+                do {
+                    $Keys = @(Get-PageantKeys -Agent $Bridge.Agent | ForEach-Object { Get-KeyId $_ })
+                    if ($Keys.Count -lt 2) { Start-Sleep -Milliseconds 200 }
+                }
+                while ($Keys.Count -lt 2 -and (Get-Date) -lt $Deadline)
+
+                $Position = [array]::IndexOf($Keys, $RegularKey)
+                if ($Keys.Count -lt 2 -or $Position -ne ($First ? $Keys.Count - 1 : 0)) {
+                    throw "Pageant listed the regular key at position $Position of $($Keys.Count) with $Flag."
+                }
+            }
+            finally { Stop-Pageants }
+        }
+
+        Add-Result -Name 'PAGEANT-PROVIDERORDER' -Status 'Pass' `
+            -Detail '-providerkeysfirst listed certificates first and -providerkeysfirstoff listed them last.'
+    }
+    finally {
+        Remove-Item -LiteralPath $KeyPath, "$KeyPath.pub" -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Test registry persistence of PuTTY command-line flags
 function Test-RegistryFlags {
     # Build table of on/off flag pairs that should persist to registry
@@ -2404,6 +2457,7 @@ function Test-RegistryFlags {
         TrustedCertsOnly        = @{ On = '-trustedcertsonly';        Off = '-trustedcertsonlyoff' }
         IgnoreExpiredCerts      = @{ On = '-ignoreexpiredcerts';      Off = '-ignoreexpiredcertsoff' }
         AllowAnyCert            = @{ On = '-allowanycert';            Off = '-allowanycertoff' }
+        ProviderKeysFirst       = @{ On = '-providerkeysfirst';       Off = '-providerkeysfirstoff' }
     }
 
     $Executables = @($script:Paths.Plink, $script:Paths.Pscp, $script:Paths.Psftp, $script:Paths.Pageant) |
@@ -2901,6 +2955,8 @@ try {
     }
 
     Test-PageantFilters -Positive $Matrix.Positive -Negative $Matrix.Negative -SmartCardLogon $Matrix.SmartCardLogon
+
+    Test-PageantProviderOrder -Case ($Matrix.Positive | Select-Object -First 1)
 
     Test-RegistryFlags
 }

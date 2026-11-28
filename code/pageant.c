@@ -373,13 +373,19 @@ static strbuf *makeblob2base(ssh_key *key)
  * with a PPK, or with another public representation of the same provider
  * key. The provider selector and requested SSH algorithm are both needed
  * when signing, so use an internal sort key derived from the exact public
- * blob. Valid SSH public blobs begin with a uint32 string length, making
- * this leading marker unambiguous.
+ * blob. The marker byte gives the key a leading algorithm-name length that
+ * no valid SSH public blob has, and its value (0x00 or 0xFF) sorts
+ * provider-backed keys before or after regular keys in the list offered to
+ * clients. It is read once because stored records are keyed by it.
  */
 static strbuf *make_provider_base_pub(ptrlen full_pub)
 {
+    static int marker = -1;
+    if (marker < 0)
+        marker = cert_provider_keys_first(CERT_QUERY) ? 0x00 : 0xFF;
+
     strbuf *blob = strbuf_new();
-    put_byte(blob, 0xFF);
+    put_byte(blob, marker);
     put_datapl(blob, full_pub);
     return blob;
 }

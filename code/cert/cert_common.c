@@ -2043,6 +2043,11 @@ BOOL cert_auth_x509_enabled(CERT_SETCMD iCommand)
 	return cert_registry_setting("AuthX509", iCommand);
 }
 
+BOOL cert_provider_keys_first(CERT_SETCMD iCommand)
+{
+	return cert_registry_setting("ProviderKeysFirst", iCommand);
+}
+
 DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand))
 {
 	DWORD flags = func(CERT_QUERY) ? MF_CHECKED : MF_UNCHECKED;
@@ -2094,6 +2099,10 @@ BOOL cert_cmdline_parse(LPCSTR sCommand)
 	else if (!strcmp(sCommand, "-x509") || !strcmp(sCommand, "-x509off"))
 	{
 		cert_auth_x509_enabled((!strcmp(sCommand, "-x509")) ? CERT_SET : CERT_UNSET);
+	}
+	else if (!strcmp(sCommand, "-providerkeysfirst") || !strcmp(sCommand, "-providerkeysfirstoff"))
+	{
+		cert_provider_keys_first((!strcmp(sCommand, "-providerkeysfirst")) ? CERT_SET : CERT_UNSET);
 	}
 	else
 	{
