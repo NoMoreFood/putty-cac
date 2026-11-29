@@ -3,9 +3,6 @@
  */
 
 #include "rcstuff.h"
-#ifdef PUTTY_CAC
-#include "cert_common.h"
-#endif // PUTTY_CAC
 
 #define APPNAME "Pageant"
 #define APPDESC "PuTTY SSH authentication agent"

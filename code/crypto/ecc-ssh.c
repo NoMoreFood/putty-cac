@@ -1438,322 +1438,6 @@ const ssh_keyalg ssh_ecdsa_nistp521 = {
     .extra = &sign_extra_nistp521,
 };
 
-#ifdef PUTTY_CAC
-static ssh_key *sk_new_priv(const ssh_keyalg *alg, ptrlen pub, ptrlen priv)
-{
-    (void)alg;
-    (void)pub;
-    (void)priv;
-    return NULL;
-}
-
-static ssh_key *ecdsa_new_pub_sk(const ssh_keyalg *alg, ptrlen data)
-{
-    BinarySource src[1];
-    BinarySource_BARE_INIT_PL(src, data);
-    get_string(src);
-    get_string(src);
-    get_string(src);
-    ptrlen appid = get_string(src);
-    if (get_err(src) || get_avail(src) || (appid.len && memchr(appid.ptr, '\0', appid.len)))
-        return NULL;
-
-    ssh_key *sshk = ecdsa_new_pub(alg, data);
-    if (!sshk)
-        return NULL;
-
-    struct ecdsa_key *ek = container_of(sshk, struct ecdsa_key, sshk);
-    ek->appid = mkstr(appid);
-    ek->flags = 0;
-    ek->publicKeyRaw = ek->credId = make_ptrlen(NULL, 0);
-    return sshk;
-}
-
-static ssh_key* ecdsa_new_priv_openssh_sk(
-    const ssh_keyalg* alg, BinarySource* src)
-{
-    const struct ecsign_extra* extra =
-        (const struct ecsign_extra*)alg->extra;
-    struct ec_curve* curve = extra->curve();
-    assert(curve->type == EC_WEIERSTRASS);
-
-    ptrlen curve_name = get_string(src);
-    ptrlen public_key = get_string(src);
-    ptrlen appid = get_string(src);
-    unsigned flags = get_byte(src);
-    ptrlen cred_id = get_string(src);
-    get_string(src); // reserved
-    if (get_err(src) || !ptrlen_eq_string(curve_name, curve->name) ||
-        public_key.len != 1 + 2 * ((curve->fieldBits + 7) / 8) ||
-        ((const unsigned char *)public_key.ptr)[0] != 4 ||
-        (appid.len && memchr(appid.ptr, '\0', appid.len)))
-        return NULL;
-
-    WeierstrassPoint *point = ecdsa_decode(public_key, curve);
-    if (!point)
-        return NULL;
-
-    struct ecdsa_key* ek = snew(struct ecdsa_key);
-    ek->sshk.vt = alg;
-    ek->curve = curve;
-    ek->privateKey = NULL;
-
-    // get the raw key since their no way to extract it later
-    ek->publicKeyRaw = public_key;
-    ek->publicKey = point;
-
-    // Remove the validated uncompressed-point marker from the raw key.
-    ek->publicKeyRaw.ptr = ((char*) ek->publicKeyRaw.ptr) + 1;
-    ek->publicKeyRaw.len--;
-    ek->publicKeyRaw.ptr = mkstr(ek->publicKeyRaw);
-
-    // get appid and cred id
-    ek->appid = mkstr(appid);
-    ek->flags = flags;
-    ek->credId = cred_id;
-    ek->credId.ptr = mkstr(ek->credId);
-
-    return &ek->sshk;
-}
-
-static void ecdsa_freekey_sk(ssh_key* key)
-{
-    struct ecdsa_key* ek = container_of(key, struct ecdsa_key, sshk);
-
-    // free sk specific values and call standard function to free rest
-    if (ek->appid) sfree(ek->appid);
-    if (ek->credId.ptr) sfree(ek->credId.ptr);
-    if (ek->publicKeyRaw.ptr) sfree(ek->publicKeyRaw.ptr);
-    ecdsa_freekey(key);
-}
-
-static void ecdsa_public_blob_sk(ssh_key* key, BinarySink* bs)
-{
-    struct ecdsa_key* ek = container_of(key, struct ecdsa_key, sshk);
-
-    // call standard function but add on appid
-    ecdsa_public_blob(key, bs);
-    put_stringz(bs, ek->appid);
-}
-
-static bool sk_verify(ssh_key *key, ptrlen sig, ptrlen data)
-{
-    const struct ecsign_extra *extra = (const struct ecsign_extra *)key->vt->extra;
-    bool edwards = extra->curve()->type == EC_EDWARDS;
-    const char *appid = edwards ? container_of(key, struct eddsa_key, sshk)->appid :
-        container_of(key, struct ecdsa_key, sshk)->appid;
-    BinarySource src[1];
-    BinarySource_BARE_INIT_PL(src, sig);
-    if (!ptrlen_eq_string(get_string(src), key->vt->ssh_id))
-        return false;
-
-    ptrlen signature = get_string(src);
-    unsigned flags = get_byte(src);
-    uint32_t counter = get_uint32(src);
-    if (get_err(src) || get_avail(src))
-        return false;
-    if (!edwards)
-    {
-        BinarySource_BARE_INIT_PL(src, signature);
-        get_string(src);
-        get_string(src);
-        if (get_err(src) || get_avail(src))
-            return false;
-    }
-
-    // Security keys sign SHA256(application) || flags || counter || hash(message).
-    const ssh_hashalg *message_hash = edwards ? &ssh_sha256 : extra->hash;
-    unsigned char signed_data[32 + 1 + 4 + MAX_HASH_LEN];
-    hash_simple(&ssh_sha256, ptrlen_from_asciz(appid), signed_data);
-    signed_data[32] = flags;
-    PUT_32BIT_MSB_FIRST(signed_data + 33, counter);
-    hash_simple(message_hash, data, signed_data + 37);
-    ptrlen preimage = make_ptrlen(signed_data, 37 + message_hash->hlen);
-    return edwards ? eddsa_verify(key, sig, preimage) : ecdsa_verify(key, sig, preimage);
-}
-
-const ssh_keyalg ssh_ecdsa_nistp256_sk = {
-    .new_pub = ecdsa_new_pub_sk,
-    .new_priv = sk_new_priv,
-    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
-    .freekey = ecdsa_freekey_sk,
-    .invalid = ec_signkey_invalid,
-    .sign = ecdsa_sign,
-    .verify = sk_verify,
-    .public_blob = ecdsa_public_blob_sk,
-    .private_blob = ecdsa_private_blob,
-    .openssh_blob = ecdsa_openssh_blob,
-    .has_private = ecdsa_has_private,	
-    .cache_str = ecdsa_cache_str,
-    .components = ecdsa_components,
-    .base_key = nullkey_base_key,	
-    .pubkey_bits = ec_shared_pubkey_bits,
-	.supported_flags = nullkey_supported_flags,
-    .alternate_ssh_id = nullkey_alternate_ssh_id,
-    .alg_desc = ec_alg_desc,
-    .variable_size = nullkey_variable_size_no,
-    .ssh_id = "sk-ecdsa-sha2-nistp256@openssh.com",
-    .cache_id = "sk-ecdsa-sha2-nistp256@openssh.com",
-    .extra = &sign_extra_nistp256,
-};
-
-const ssh_keyalg ssh_ecdsa_nistp384_sk = {
-    .new_pub = ecdsa_new_pub_sk,
-    .new_priv = sk_new_priv,
-    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
-    .freekey = ecdsa_freekey_sk,
-    .invalid = ec_signkey_invalid,
-    .sign = ecdsa_sign,
-    .verify = sk_verify,
-    .public_blob = ecdsa_public_blob_sk,
-    .private_blob = ecdsa_private_blob,
-    .openssh_blob = ecdsa_openssh_blob,
-    .has_private = ecdsa_has_private,	
-    .cache_str = ecdsa_cache_str,
-    .components = ecdsa_components,
-    .base_key = nullkey_base_key,	
-    .pubkey_bits = ec_shared_pubkey_bits,
-	.supported_flags = nullkey_supported_flags,
-    .alternate_ssh_id = nullkey_alternate_ssh_id,
-    .alg_desc = ec_alg_desc,
-    .variable_size = nullkey_variable_size_no,
-    .ssh_id = "sk-ecdsa-sha2-nistp384@openssh.com",
-    .cache_id = "sk-ecdsa-sha2-nistp384@openssh.com",
-    .extra = &sign_extra_nistp384,
-};
-
-const ssh_keyalg ssh_ecdsa_nistp521_sk = {
-    .new_pub = ecdsa_new_pub_sk,
-    .new_priv = sk_new_priv,
-    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
-    .freekey = ecdsa_freekey_sk,
-    .invalid = ec_signkey_invalid,
-    .sign = ecdsa_sign,
-    .verify = sk_verify,
-    .public_blob = ecdsa_public_blob_sk,
-    .private_blob = ecdsa_private_blob,
-    .openssh_blob = ecdsa_openssh_blob,
-    .has_private = ecdsa_has_private,	
-    .cache_str = ecdsa_cache_str,
-    .components = ecdsa_components,
-    .base_key = nullkey_base_key,	
-    .pubkey_bits = ec_shared_pubkey_bits,
-	.supported_flags = nullkey_supported_flags,
-    .alternate_ssh_id = nullkey_alternate_ssh_id,
-    .alg_desc = ec_alg_desc,
-    .variable_size = nullkey_variable_size_no,
-    .ssh_id = "sk-ecdsa-sha2-nistp521@openssh.com",
-    .cache_id = "sk-ecdsa-sha2-nistp521@openssh.com",
-    .extra = &sign_extra_nistp521,
-};
-
-static ssh_key *eddsa_new_pub_sk(const ssh_keyalg *alg, ptrlen data)
-{
-    BinarySource src[1];
-    BinarySource_BARE_INIT_PL(src, data);
-    get_string(src);
-    get_string(src);
-    ptrlen appid = get_string(src);
-    if (get_err(src) || get_avail(src) || (appid.len && memchr(appid.ptr, '\0', appid.len)))
-        return NULL;
-
-    ssh_key *sshk = eddsa_new_pub(alg, data);
-    if (!sshk)
-        return NULL;
-
-    struct eddsa_key *ek = container_of(sshk, struct eddsa_key, sshk);
-    ek->appid = mkstr(appid);
-    ek->flags = 0;
-    ek->publicKeyRaw = ek->credId = make_ptrlen(NULL, 0);
-    return sshk;
-}
-
-static ssh_key* eddsa_new_priv_openssh_sk(
-    const ssh_keyalg* alg, BinarySource* src)
-{
-    const struct ecsign_extra* extra =
-        (const struct ecsign_extra*)alg->extra;
-    struct ec_curve* curve = extra->curve();
-    assert(curve->type == EC_EDWARDS);
-
-    ptrlen public_key = get_string(src);
-    ptrlen appid = get_string(src);
-    unsigned flags = get_byte(src);
-    ptrlen cred_id = get_string(src);
-    get_string(src); // reserved
-    if (get_err(src) || public_key.len != curve->fieldBytes ||
-        (appid.len && memchr(appid.ptr, '\0', appid.len)))
-        return NULL;
-
-    EdwardsPoint *point = eddsa_decode(public_key, curve);
-    if (!point)
-        return NULL;
-
-    struct eddsa_key* ek = snew(struct eddsa_key);
-    ek->sshk.vt = alg;
-    ek->curve = curve;
-    ek->privateKey = NULL;
-
-    // get the raw key since their no way to extract it later
-    ek->publicKeyRaw = public_key;
-    ek->publicKey = point;
-    ek->publicKeyRaw.ptr = mkstr(ek->publicKeyRaw);
-
-    // get appid and cred id
-    ek->appid = mkstr(appid);
-    ek->flags = flags;
-    ek->credId = cred_id;
-    ek->credId.ptr = mkstr(ek->credId);
-
-    return &ek->sshk;
-}
-
-static void eddsa_freekey_sk(ssh_key* key)
-{
-    struct eddsa_key* ek = container_of(key, struct eddsa_key, sshk);
-    
-    // free sk specific values and call standard function to free rest
-    if (ek->appid) sfree(ek->appid);
-    if (ek->credId.ptr) sfree(ek->credId.ptr);
-    if (ek->publicKeyRaw.ptr) sfree(ek->publicKeyRaw.ptr);
-    eddsa_freekey(key);
-}
-
-static void eddsa_public_blob_sk(ssh_key* key, BinarySink* bs)
-{
-    struct eddsa_key* ek = container_of(key, struct eddsa_key, sshk);
-
-    put_stringz(bs, ek->sshk.vt->ssh_id);
-    put_epoint(bs, ek->publicKey, ek->curve, false);
-    put_stringz(bs, ek->appid);
-}
-
-const ssh_keyalg ssh_ecdsa_ed25519_sk = {
-    .new_pub = eddsa_new_pub_sk,
-    .new_priv = sk_new_priv,
-    .new_priv_openssh = eddsa_new_priv_openssh_sk,
-    .freekey = eddsa_freekey_sk,
-    .invalid = ec_signkey_invalid,
-    .sign = eddsa_sign,
-    .verify = sk_verify,
-    .public_blob = eddsa_public_blob_sk,
-    .private_blob = eddsa_private_blob,
-    .openssh_blob = eddsa_openssh_blob,
-    .has_private = eddsa_has_private,
-    .cache_str = eddsa_cache_str,
-    .components = eddsa_components,
-    .base_key = nullkey_base_key,	
-    .pubkey_bits = ec_shared_pubkey_bits,
-	.supported_flags = nullkey_supported_flags,
-    .alternate_ssh_id = nullkey_alternate_ssh_id,
-    .alg_desc = ec_alg_desc,
-    .variable_size = nullkey_variable_size_no,
-    .ssh_id = "sk-ssh-ed25519@openssh.com",
-    .cache_id = "sk-ssh-ed25519@openssh.com",
-    .extra = &sign_extra_ed25519,
-};
-#endif // PUTTY_CAC
-
 /* ----------------------------------------------------------------------
  * Exposed ECDH interfaces
  */
@@ -2149,6 +1833,320 @@ bool ec_ed_alg_and_curve_by_bits(
 #ifdef PUTTY_CAC
 
 #include "cert_common.h"
+
+static ssh_key *sk_new_priv(const ssh_keyalg *alg, ptrlen pub, ptrlen priv)
+{
+    (void)alg;
+    (void)pub;
+    (void)priv;
+    return NULL;
+}
+
+static ssh_key *ecdsa_new_pub_sk(const ssh_keyalg *alg, ptrlen data)
+{
+    BinarySource src[1];
+    BinarySource_BARE_INIT_PL(src, data);
+    get_string(src);
+    get_string(src);
+    get_string(src);
+    ptrlen appid = get_string(src);
+    if (get_err(src) || get_avail(src) || (appid.len && memchr(appid.ptr, '\0', appid.len)))
+        return NULL;
+
+    ssh_key *sshk = ecdsa_new_pub(alg, data);
+    if (!sshk)
+        return NULL;
+
+    struct ecdsa_key *ek = container_of(sshk, struct ecdsa_key, sshk);
+    ek->appid = mkstr(appid);
+    ek->flags = 0;
+    ek->publicKeyRaw = ek->credId = make_ptrlen(NULL, 0);
+    return sshk;
+}
+
+static ssh_key* ecdsa_new_priv_openssh_sk(
+    const ssh_keyalg* alg, BinarySource* src)
+{
+    const struct ecsign_extra* extra =
+        (const struct ecsign_extra*)alg->extra;
+    struct ec_curve* curve = extra->curve();
+    assert(curve->type == EC_WEIERSTRASS);
+
+    ptrlen curve_name = get_string(src);
+    ptrlen public_key = get_string(src);
+    ptrlen appid = get_string(src);
+    unsigned flags = get_byte(src);
+    ptrlen cred_id = get_string(src);
+    get_string(src); // reserved
+    if (get_err(src) || !ptrlen_eq_string(curve_name, curve->name) ||
+        public_key.len != 1 + 2 * ((curve->fieldBits + 7) / 8) ||
+        ((const unsigned char *)public_key.ptr)[0] != 4 ||
+        (appid.len && memchr(appid.ptr, '\0', appid.len)))
+        return NULL;
+
+    WeierstrassPoint *point = ecdsa_decode(public_key, curve);
+    if (!point)
+        return NULL;
+
+    struct ecdsa_key* ek = snew(struct ecdsa_key);
+    ek->sshk.vt = alg;
+    ek->curve = curve;
+    ek->privateKey = NULL;
+
+    // get the raw key since their no way to extract it later
+    ek->publicKeyRaw = public_key;
+    ek->publicKey = point;
+
+    // Remove the validated uncompressed-point marker from the raw key.
+    ek->publicKeyRaw.ptr = ((char*) ek->publicKeyRaw.ptr) + 1;
+    ek->publicKeyRaw.len--;
+    ek->publicKeyRaw.ptr = mkstr(ek->publicKeyRaw);
+
+    // get appid and cred id
+    ek->appid = mkstr(appid);
+    ek->flags = flags;
+    ek->credId = cred_id;
+    ek->credId.ptr = mkstr(ek->credId);
+
+    return &ek->sshk;
+}
+
+static void ecdsa_freekey_sk(ssh_key* key)
+{
+    struct ecdsa_key* ek = container_of(key, struct ecdsa_key, sshk);
+
+    // free sk specific values and call standard function to free rest
+    if (ek->appid) sfree(ek->appid);
+    if (ek->credId.ptr) sfree(ek->credId.ptr);
+    if (ek->publicKeyRaw.ptr) sfree(ek->publicKeyRaw.ptr);
+    ecdsa_freekey(key);
+}
+
+static void ecdsa_public_blob_sk(ssh_key* key, BinarySink* bs)
+{
+    struct ecdsa_key* ek = container_of(key, struct ecdsa_key, sshk);
+
+    // call standard function but add on appid
+    ecdsa_public_blob(key, bs);
+    put_stringz(bs, ek->appid);
+}
+
+static bool sk_verify(ssh_key *key, ptrlen sig, ptrlen data)
+{
+    const struct ecsign_extra *extra = (const struct ecsign_extra *)key->vt->extra;
+    bool edwards = extra->curve()->type == EC_EDWARDS;
+    const char *appid = edwards ? container_of(key, struct eddsa_key, sshk)->appid :
+        container_of(key, struct ecdsa_key, sshk)->appid;
+    BinarySource src[1];
+    BinarySource_BARE_INIT_PL(src, sig);
+    if (!ptrlen_eq_string(get_string(src), key->vt->ssh_id))
+        return false;
+
+    ptrlen signature = get_string(src);
+    unsigned flags = get_byte(src);
+    uint32_t counter = get_uint32(src);
+    if (get_err(src) || get_avail(src))
+        return false;
+    if (!edwards)
+    {
+        BinarySource_BARE_INIT_PL(src, signature);
+        get_string(src);
+        get_string(src);
+        if (get_err(src) || get_avail(src))
+            return false;
+    }
+
+    // Security keys sign SHA256(application) || flags || counter || hash(message).
+    const ssh_hashalg *message_hash = edwards ? &ssh_sha256 : extra->hash;
+    unsigned char signed_data[32 + 1 + 4 + MAX_HASH_LEN];
+    hash_simple(&ssh_sha256, ptrlen_from_asciz(appid), signed_data);
+    signed_data[32] = flags;
+    PUT_32BIT_MSB_FIRST(signed_data + 33, counter);
+    hash_simple(message_hash, data, signed_data + 37);
+    ptrlen preimage = make_ptrlen(signed_data, 37 + message_hash->hlen);
+    return edwards ? eddsa_verify(key, sig, preimage) : ecdsa_verify(key, sig, preimage);
+}
+
+const ssh_keyalg ssh_ecdsa_nistp256_sk = {
+    .new_pub = ecdsa_new_pub_sk,
+    .new_priv = sk_new_priv,
+    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
+    .freekey = ecdsa_freekey_sk,
+    .invalid = ec_signkey_invalid,
+    .sign = ecdsa_sign,
+    .verify = sk_verify,
+    .public_blob = ecdsa_public_blob_sk,
+    .private_blob = ecdsa_private_blob,
+    .openssh_blob = ecdsa_openssh_blob,
+    .has_private = ecdsa_has_private,	
+    .cache_str = ecdsa_cache_str,
+    .components = ecdsa_components,
+    .base_key = nullkey_base_key,	
+    .pubkey_bits = ec_shared_pubkey_bits,
+	.supported_flags = nullkey_supported_flags,
+    .alternate_ssh_id = nullkey_alternate_ssh_id,
+    .alg_desc = ec_alg_desc,
+    .variable_size = nullkey_variable_size_no,
+    .ssh_id = "sk-ecdsa-sha2-nistp256@openssh.com",
+    .cache_id = "sk-ecdsa-sha2-nistp256@openssh.com",
+    .extra = &sign_extra_nistp256,
+};
+
+const ssh_keyalg ssh_ecdsa_nistp384_sk = {
+    .new_pub = ecdsa_new_pub_sk,
+    .new_priv = sk_new_priv,
+    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
+    .freekey = ecdsa_freekey_sk,
+    .invalid = ec_signkey_invalid,
+    .sign = ecdsa_sign,
+    .verify = sk_verify,
+    .public_blob = ecdsa_public_blob_sk,
+    .private_blob = ecdsa_private_blob,
+    .openssh_blob = ecdsa_openssh_blob,
+    .has_private = ecdsa_has_private,	
+    .cache_str = ecdsa_cache_str,
+    .components = ecdsa_components,
+    .base_key = nullkey_base_key,	
+    .pubkey_bits = ec_shared_pubkey_bits,
+	.supported_flags = nullkey_supported_flags,
+    .alternate_ssh_id = nullkey_alternate_ssh_id,
+    .alg_desc = ec_alg_desc,
+    .variable_size = nullkey_variable_size_no,
+    .ssh_id = "sk-ecdsa-sha2-nistp384@openssh.com",
+    .cache_id = "sk-ecdsa-sha2-nistp384@openssh.com",
+    .extra = &sign_extra_nistp384,
+};
+
+const ssh_keyalg ssh_ecdsa_nistp521_sk = {
+    .new_pub = ecdsa_new_pub_sk,
+    .new_priv = sk_new_priv,
+    .new_priv_openssh = ecdsa_new_priv_openssh_sk,
+    .freekey = ecdsa_freekey_sk,
+    .invalid = ec_signkey_invalid,
+    .sign = ecdsa_sign,
+    .verify = sk_verify,
+    .public_blob = ecdsa_public_blob_sk,
+    .private_blob = ecdsa_private_blob,
+    .openssh_blob = ecdsa_openssh_blob,
+    .has_private = ecdsa_has_private,	
+    .cache_str = ecdsa_cache_str,
+    .components = ecdsa_components,
+    .base_key = nullkey_base_key,	
+    .pubkey_bits = ec_shared_pubkey_bits,
+	.supported_flags = nullkey_supported_flags,
+    .alternate_ssh_id = nullkey_alternate_ssh_id,
+    .alg_desc = ec_alg_desc,
+    .variable_size = nullkey_variable_size_no,
+    .ssh_id = "sk-ecdsa-sha2-nistp521@openssh.com",
+    .cache_id = "sk-ecdsa-sha2-nistp521@openssh.com",
+    .extra = &sign_extra_nistp521,
+};
+
+static ssh_key *eddsa_new_pub_sk(const ssh_keyalg *alg, ptrlen data)
+{
+    BinarySource src[1];
+    BinarySource_BARE_INIT_PL(src, data);
+    get_string(src);
+    get_string(src);
+    ptrlen appid = get_string(src);
+    if (get_err(src) || get_avail(src) || (appid.len && memchr(appid.ptr, '\0', appid.len)))
+        return NULL;
+
+    ssh_key *sshk = eddsa_new_pub(alg, data);
+    if (!sshk)
+        return NULL;
+
+    struct eddsa_key *ek = container_of(sshk, struct eddsa_key, sshk);
+    ek->appid = mkstr(appid);
+    ek->flags = 0;
+    ek->publicKeyRaw = ek->credId = make_ptrlen(NULL, 0);
+    return sshk;
+}
+
+static ssh_key* eddsa_new_priv_openssh_sk(
+    const ssh_keyalg* alg, BinarySource* src)
+{
+    const struct ecsign_extra* extra =
+        (const struct ecsign_extra*)alg->extra;
+    struct ec_curve* curve = extra->curve();
+    assert(curve->type == EC_EDWARDS);
+
+    ptrlen public_key = get_string(src);
+    ptrlen appid = get_string(src);
+    unsigned flags = get_byte(src);
+    ptrlen cred_id = get_string(src);
+    get_string(src); // reserved
+    if (get_err(src) || public_key.len != curve->fieldBytes ||
+        (appid.len && memchr(appid.ptr, '\0', appid.len)))
+        return NULL;
+
+    EdwardsPoint *point = eddsa_decode(public_key, curve);
+    if (!point)
+        return NULL;
+
+    struct eddsa_key* ek = snew(struct eddsa_key);
+    ek->sshk.vt = alg;
+    ek->curve = curve;
+    ek->privateKey = NULL;
+
+    // get the raw key since their no way to extract it later
+    ek->publicKeyRaw = public_key;
+    ek->publicKey = point;
+    ek->publicKeyRaw.ptr = mkstr(ek->publicKeyRaw);
+
+    // get appid and cred id
+    ek->appid = mkstr(appid);
+    ek->flags = flags;
+    ek->credId = cred_id;
+    ek->credId.ptr = mkstr(ek->credId);
+
+    return &ek->sshk;
+}
+
+static void eddsa_freekey_sk(ssh_key* key)
+{
+    struct eddsa_key* ek = container_of(key, struct eddsa_key, sshk);
+    
+    // free sk specific values and call standard function to free rest
+    if (ek->appid) sfree(ek->appid);
+    if (ek->credId.ptr) sfree(ek->credId.ptr);
+    if (ek->publicKeyRaw.ptr) sfree(ek->publicKeyRaw.ptr);
+    eddsa_freekey(key);
+}
+
+static void eddsa_public_blob_sk(ssh_key* key, BinarySink* bs)
+{
+    struct eddsa_key* ek = container_of(key, struct eddsa_key, sshk);
+
+    put_stringz(bs, ek->sshk.vt->ssh_id);
+    put_epoint(bs, ek->publicKey, ek->curve, false);
+    put_stringz(bs, ek->appid);
+}
+
+const ssh_keyalg ssh_ecdsa_ed25519_sk = {
+    .new_pub = eddsa_new_pub_sk,
+    .new_priv = sk_new_priv,
+    .new_priv_openssh = eddsa_new_priv_openssh_sk,
+    .freekey = eddsa_freekey_sk,
+    .invalid = ec_signkey_invalid,
+    .sign = eddsa_sign,
+    .verify = sk_verify,
+    .public_blob = eddsa_public_blob_sk,
+    .private_blob = eddsa_private_blob,
+    .openssh_blob = eddsa_openssh_blob,
+    .has_private = eddsa_has_private,
+    .cache_str = eddsa_cache_str,
+    .components = eddsa_components,
+    .base_key = nullkey_base_key,	
+    .pubkey_bits = ec_shared_pubkey_bits,
+	.supported_flags = nullkey_supported_flags,
+    .alternate_ssh_id = nullkey_alternate_ssh_id,
+    .alg_desc = ec_alg_desc,
+    .variable_size = nullkey_variable_size_no,
+    .ssh_id = "sk-ssh-ed25519@openssh.com",
+    .cache_id = "sk-ssh-ed25519@openssh.com",
+    .extra = &sign_extra_ed25519,
+};
 
 static WeierstrassPoint *parse_x509_ecdsa_pubkey(
     ptrlen cert, const char *keyalg, const struct ec_curve *curve)

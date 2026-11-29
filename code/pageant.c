@@ -270,16 +270,6 @@ struct PageantSignOp {
     PageantAsyncOp pao;
 };
 
-#ifdef PUTTY_CAC
-typedef struct PageantProviderAddOp PageantProviderAddOp;
-struct PageantProviderAddOp {
-    const ssh_keyalg *alg;
-    char *selector;
-    unsigned char failure_type;
-    PageantAsyncOp pao;
-};
-#endif
-
 /* Master lock that indicates whether a GUI request is currently in
  * progress */
 static bool gui_request_in_progress = false;
@@ -714,6 +704,14 @@ ptrlen pageant_listed_public_blob(PageantPublicKey *pub)
         ptrlen_from_strbuf(pub->provider_alt_pub) : pub->sort.full_pub;
 }
 
+typedef struct PageantProviderAddOp PageantProviderAddOp;
+struct PageantProviderAddOp {
+    const ssh_keyalg *alg;
+    char *selector;
+    unsigned char failure_type;
+    PageantAsyncOp pao;
+};
+
 static void pageant_provider_addop_free(PageantAsyncOp *pao)
 {
     PageantProviderAddOp *op = container_of(
@@ -769,6 +767,44 @@ static const PageantAsyncOpVtable pageant_provider_addop_vtable = {
     .coroutine = pageant_provider_addop_coroutine,
     .free = pageant_provider_addop_free,
 };
+
+// defined in sshpubk
+char* ssh2_pubkey_openssh_str_direct(const char* comment, const void* v_pub_blob, int pub_len);
+
+char* pageant_nth_ssh2_string(int i, bool include_subject)
+{
+    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
+    if (pkey == NULL) return NULL;
+    ptrlen blob = pageant_provider_public_blob(
+        pkey, cert_auth_x509_enabled(CERT_QUERY), false);
+    char* subject = include_subject && pub_to_priv(pkey)->provider_backed ?
+        cert_subject_string(pkey->comment) : NULL;
+    char* comment = subject != NULL ? dupcat(pkey->comment, " ", subject) : NULL;
+    char* ret = ssh2_pubkey_openssh_str_direct(
+        comment != NULL ? comment : pkey->comment, blob.ptr, blob.len);
+    sfree(comment);
+    sfree(subject);
+    return ret;
+}
+
+char* pageant_nth_ssh2_comment(int i)
+{
+    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
+    if (pkey == NULL) return NULL;
+    return pkey->comment;
+}
+
+bool pageant_nth_ssh2_is_provider(int i)
+{
+    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
+    return pkey != NULL && pub_to_priv(pkey)->provider_backed;
+}
+
+bool pageant_ssh2_blob_is_provider(ptrlen blob)
+{
+    PageantPublicKey *pkey = findpubkey2(blob);
+    return pkey != NULL && pub_to_priv(pkey)->provider_backed;
+}
 #endif
 
 static bool pageant_add_ssh2_key_encrypted(PageantPublicKeySort sort,
@@ -857,9 +893,6 @@ static void list_keys(BinarySink *bs, int ssh_version, bool extended)
 {
     int i;
     PageantPublicKey *pub;
-#ifdef PUTTY_CAC
-    bool use_x509 = ssh_version == 2 && cert_auth_x509_enabled(CERT_QUERY);
-#endif
 
     put_uint32(bs, count_keys(ssh_version));
     for (i = find_first_pubkey_for_version(ssh_version);
@@ -868,6 +901,7 @@ static void list_keys(BinarySink *bs, int ssh_version, bool extended)
             break;
 
 #ifdef PUTTY_CAC
+        bool use_x509 = ssh_version == 2 && cert_auth_x509_enabled(CERT_QUERY);
         if (ssh_version > 1)
             put_stringpl(bs, pageant_provider_public_blob(pub, use_x509, true));
         else
@@ -3261,43 +3295,3 @@ void pageant_pubkey_free(struct pageant_pubkey *key)
     strbuf_free(key->blob);
     sfree(key);
 }
-
-#ifdef PUTTY_CAC
-// defined in sshpubk
-char* ssh2_pubkey_openssh_str_direct(const char* comment, const void* v_pub_blob, int pub_len);
-
-char* pageant_nth_ssh2_string(int i, bool include_subject)
-{
-    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
-    if (pkey == NULL) return NULL;
-    ptrlen blob = pageant_provider_public_blob(
-        pkey, cert_auth_x509_enabled(CERT_QUERY), false);
-    char* subject = include_subject && pub_to_priv(pkey)->provider_backed ?
-        cert_subject_string(pkey->comment) : NULL;
-    char* comment = subject != NULL ? dupcat(pkey->comment, " ", subject) : NULL;
-    char* ret = ssh2_pubkey_openssh_str_direct(
-        comment != NULL ? comment : pkey->comment, blob.ptr, blob.len);
-    sfree(comment);
-    sfree(subject);
-    return ret;
-}
-
-char* pageant_nth_ssh2_comment(int i)
-{
-    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
-    if (pkey == NULL) return NULL;
-    return pkey->comment;
-}
-
-bool pageant_nth_ssh2_is_provider(int i)
-{
-    PageantPublicKey* pkey = pageant_nth_pubkey(2, i);
-    return pkey != NULL && pub_to_priv(pkey)->provider_backed;
-}
-
-bool pageant_ssh2_blob_is_provider(ptrlen blob)
-{
-    PageantPublicKey *pkey = findpubkey2(blob);
-    return pkey != NULL && pub_to_priv(pkey)->provider_backed;
-}
-#endif // PUTTY_CAC

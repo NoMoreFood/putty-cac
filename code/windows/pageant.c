@@ -94,6 +94,57 @@ static int initial_menuitems_count;
 #define IDM_SCONLY   0x0180
 #define IDM_NOEXPR   0x0190
 #define IDM_TRUSTED  0x01A0
+
+static char *load_remembered_providers(void)
+{
+    DWORD size = 0;
+    LSTATUS status = RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
+                                  RRF_RT_REG_MULTI_SZ, NULL, NULL, &size);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
+        return dupstr("");
+    if (status != ERROR_SUCCESS || size > SIZE_MAX - 2)
+        return NULL;
+    char *list = snewn((size_t)size + 2, char);
+    memset(list + size, 0, 2);
+    if (RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
+                     RRF_RT_REG_MULTI_SZ, NULL, list, &size) == ERROR_SUCCESS)
+        return list;
+    sfree(list);
+    return NULL;
+}
+
+void pageant_remember_provider(const char *selector, bool add)
+{
+    if (!cert_save_cert_list_enabled(CERT_QUERY))
+        return;
+    if (!selector) {
+        RegDeleteKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList");
+        return;
+    }
+
+    char *list = load_remembered_providers();
+    if (!list)
+        return;
+    strbuf *updated = strbuf_new();
+    bool present = false;
+    for (const char *p = list; *p; p += strlen(p) + 1) {
+        if (!strcmp(selector, p))
+            present = true;
+        else
+            put_asciz(updated, p);
+    }
+    if (add != present) {
+        if (add)
+            put_asciz(updated, selector);
+        if (!updated->len)
+            put_byte(updated, 0);
+        put_byte(updated, 0);
+        RegSetKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
+                        REG_MULTI_SZ, updated->s, updated->len);
+    }
+    strbuf_free(updated);
+    sfree(list);
+}
 #endif // PUTTY_CAC
 
 /*
@@ -511,59 +562,6 @@ void keylist_update(void)
     }
 
 }
-
-#ifdef PUTTY_CAC
-static char *load_remembered_providers(void)
-{
-    DWORD size = 0;
-    LSTATUS status = RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
-                                  RRF_RT_REG_MULTI_SZ, NULL, NULL, &size);
-    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
-        return dupstr("");
-    if (status != ERROR_SUCCESS || size > SIZE_MAX - 2)
-        return NULL;
-    char *list = snewn((size_t)size + 2, char);
-    memset(list + size, 0, 2);
-    if (RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
-                     RRF_RT_REG_MULTI_SZ, NULL, list, &size) == ERROR_SUCCESS)
-        return list;
-    sfree(list);
-    return NULL;
-}
-
-void pageant_remember_provider(const char *selector, bool add)
-{
-    if (!cert_save_cert_list_enabled(CERT_QUERY))
-        return;
-    if (!selector) {
-        RegDeleteKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList");
-        return;
-    }
-
-    char *list = load_remembered_providers();
-    if (!list)
-        return;
-    strbuf *updated = strbuf_new();
-    bool present = false;
-    for (const char *p = list; *p; p += strlen(p) + 1) {
-        if (!strcmp(selector, p))
-            present = true;
-        else
-            put_asciz(updated, p);
-    }
-    if (add != present) {
-        if (add)
-            put_asciz(updated, selector);
-        if (!updated->len)
-            put_byte(updated, 0);
-        put_byte(updated, 0);
-        RegSetKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
-                        REG_MULTI_SZ, updated->s, updated->len);
-    }
-    strbuf_free(updated);
-    sfree(list);
-}
-#endif
 
 static void win_add_keyfile(Filename *filename, bool encrypted)
 {

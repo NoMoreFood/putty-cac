@@ -13,6 +13,443 @@
 #ifdef PUTTY_CAC
 #include "cert_common.h"
 #include "cert_portable.h"
+
+struct cert_data {
+	dlgcontrol* cert_set_pkcs_button, * cert_set_fido_button, * cert_set_capi_button, * cert_clear_button, * cert_view_button,
+		* cert_thumbprint_text, * cert_copy_clipboard_button, * cert_auth_checkbox;
+};
+
+void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	Conf* conf = (Conf*)data;
+	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
+
+	// use the clear button initialization to prepopulate the thumbprint field
+	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		if (cert_is_certpath(szCert))
+		{
+			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+		}
+	}
+
+	// handle copy clipboard button press
+	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
+		if (szKeyString == NULL) return;
+		cert_copy_to_clipboard(dlg->hwnd, szKeyString);
+		sfree(szKeyString);
+	}
+
+	// handle view clipboard button press
+	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		cert_display_cert(szCert, NULL);
+	}
+
+	// handle certificate clear button press
+	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
+	{
+		dlg_text_set(certd->cert_thumbprint_text, dlg, "<no certificate / key selected>");
+		conf_set_str(conf, CONF_cert_fingerprint, "");
+		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
+	}
+
+	// handle certificate set button press
+	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
+		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
+		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
+	if (szProvider != NULL && event == EVENT_ACTION)
+	{
+		char* szCert = cert_prompt(szProvider, FALSE, NULL);
+		if (szCert == NULL) return;
+		conf_set_str(conf, CONF_cert_fingerprint, szCert);
+		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
+		if (ctrl == certd->cert_set_pkcs_button)
+		{
+			char* equals = strrchr(szCert, '=');
+			if (equals != NULL) *equals = '\0';
+		}
+		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+		sfree(szCert);
+	}
+}
+
+struct fido_data {
+	dlgcontrol* fido_create_key_button, * fido_delete_key_button, * fido_import_key_button, * fido_import_ssh_button,
+        * fido_clear_key_button, * fido_algo_combobox, * fido_display_text, * fido_app_text, * fido_verification_radio, * fido_resident_radio;
+};
+
+void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+
+	Conf* conf = (Conf*)data;
+	struct fido_data* fidod = (struct fido_data*)ctrl->context.p;
+	static const char* szAlgTable[] = {
+		"ecdsa-sha2-nistp256",
+		"ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521",
+		"ssh-ed25519"
+	};
+
+	// handle fido key clear button press
+	if (ctrl == fidod->fido_clear_key_button && event == EVENT_ACTION)
+	{
+		fido_clear_keys();
+	}
+
+	// handle fido key import button press
+	if (ctrl == fidod->fido_import_key_button && event == EVENT_ACTION)
+	{
+		fido_import_keys();
+	}
+
+    // handle fido ssh key import button press
+    if (ctrl == fidod->fido_import_ssh_button && event == EVENT_ACTION)
+    {
+        char * szAppId = fido_import_openssh_key();
+        if (szAppId != NULL) 
+        {
+            // alert user of success and ask about assignment
+            if (MessageBoxW(NULL, L"FIDO OpenSSH key import was successful " \
+                L"and has been added to the FIDO cache. Do you want to assign the key to the current session?",
+                L"FIDO OpenSSH Key Import Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+            {
+                char* szCert = dupprintf("FIDO:%s", szAppId);
+                conf_set_str(conf, CONF_cert_fingerprint, szCert);
+                conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+                sfree(szCert);
+            }
+            sfree(szAppId);
+        }
+        else
+        {
+            MessageBoxW(NULL, L"No file was selected or the selected file could not be read.",
+                L"FIDO OpenSSH Key Import Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+        }
+    }
+
+	// handle fido key create button press
+	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
+	{
+		// special alert about unusual types
+		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
+		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
+			MessageBoxW(NULL, L"PuTTY CAC supports selected algorithm but most security tokens " \
+				L"do not. As a result, key creation may fail or you may see repeated, unresolvable PIN prompts " \
+				L"during creation even though you are typing the correct PIN. Do you wish to continue?",
+				L"FIDO Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+		// display name
+		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
+		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
+			MessageBoxW(NULL, L"The value provided for display name is not valid. " \
+				L"This value cannot be blank. " \
+				L"Please check this value and try again.",
+				L"FIDO Key Creation Parameters Invalid", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			if (szDisplayName != NULL) sfree(szDisplayName);
+			return;
+		}
+
+		// sanity check on parameters
+		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
+		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
+		{
+			MessageBoxW(NULL, L"The value provided for application name is not valid. " \
+				L"This value must begin for 'ssh:' for compatibility reasons. " \
+				L"Please check this value and try again.",
+				L"FIDO Key Creation Parameters Invalid", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			sfree(szDisplayName);
+			if (szAppId != NULL) sfree(szAppId);
+			return;
+		}
+
+		// fetch options from resident key and verification boxes
+		int bResidentKey = (dlg_radiobutton_get(fidod->fido_resident_radio, dlg) == 0);
+		int bVerificationRequired = (dlg_radiobutton_get(fidod->fido_verification_radio, dlg) == 1);
+
+		// attempt to create key
+		cert_set_busy_cursor(dlg->hwnd, TRUE);
+		HRESULT result = fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired);
+		cert_set_busy_cursor(dlg->hwnd, FALSE);
+		if (result == S_OK)
+		{
+			// alert user of success and ask about assignment
+			if (MessageBoxW(NULL, L"FIDO key creation was successful and has been added to the FIDO cache. " \
+				L"Do you want to assign the new key to the current session?",
+				L"FIDO Key Creation Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+			{
+				char* szCert = dupprintf("FIDO:%s", szAppId);
+				conf_set_str(conf, CONF_cert_fingerprint, szCert);
+				conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+				sfree(szCert);
+			}
+		}
+		else if (FAILED(result)) MessageBoxW(NULL, L"PuTTY could not create or save the key. Check the token, PIN, "
+			L"and whether the saved credential changed during creation.",
+			L"FIDO Key Creation Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+
+		sfree(szDisplayName);
+		sfree(szAppId);
+	}
+
+	// handle fido key delete button press
+	if (ctrl == fidod->fido_delete_key_button && event == EVENT_ACTION)
+	{
+		fido_delete_key();
+	}
+
+	// handle key algorithm key combo box population
+	if (ctrl == fidod->fido_algo_combobox && event == EVENT_REFRESH)
+	{
+		dlg_update_start(ctrl, dlg);
+		dlg_listbox_clear(ctrl, dlg);
+		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
+			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
+		dlg_listbox_select(ctrl, dlg, 0);
+		dlg_update_done(ctrl, dlg);
+	}
+
+	// default text for display name
+	if (ctrl == fidod->fido_display_text && event == EVENT_REFRESH)
+	{
+		dlg_editbox_set(ctrl, dlg, "SSH FIDO Key");
+	}
+
+	// default text for application name
+	if (ctrl == fidod->fido_app_text && event == EVENT_REFRESH)
+	{
+		dlg_editbox_set(ctrl, dlg, "ssh:");
+	}
+
+	// handle default radio bottom selection
+	if (ctrl == fidod->fido_resident_radio && event == EVENT_REFRESH ||
+		ctrl == fidod->fido_verification_radio && event == EVENT_REFRESH)
+	{
+		dlg_radiobutton_set(ctrl, dlg, 0);
+	}
+}
+
+struct capi_data {
+	dlgcontrol* capi_create_key_button, * capi_delete_key_button, * capi_provider_radio, * capi_algo_combobox,
+		* capi_name_text, * capi_no_expired_checkbox, * capi_smartcard_only_checkbox, * capi_trusted_certs_checkbox,
+		* cert_store_button;
+};
+
+void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	Conf* conf = (Conf*)data;
+
+	struct capi_data* capid = (struct capi_data*)ctrl->context.p;
+	static const char* szAlgTable[] = {
+		"rsa-1024",
+		"rsa-2048",
+		"rsa-3072",
+		"rsa-4096",
+		"ecdsa-sha2-nistp256",
+		"ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521"
+	};
+
+	// handle certificate filter - ignore expired
+	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_ignore_expired_certs(CERT_QUERY));
+	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_VALCHANGE)
+		cert_ignore_expired_certs(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle certificate filter - smartcard only expired
+	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_smartcard_certs_only(CERT_QUERY));
+	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_VALCHANGE)
+		cert_smartcard_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle certificate filter - trusted only
+	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_trusted_certs_only(CERT_QUERY));
+	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_VALCHANGE)
+		cert_trusted_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle key algorithm key combo box population
+	if (ctrl == capid->capi_algo_combobox && event == EVENT_REFRESH)
+	{
+		dlg_update_start(ctrl, dlg);
+		dlg_listbox_clear(ctrl, dlg);
+		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
+			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
+		dlg_listbox_select(ctrl, dlg, 1);
+		dlg_update_done(ctrl, dlg);
+	}
+
+	// handle capi key create button press
+	if (ctrl == capid->capi_create_key_button && event == EVENT_ACTION)
+	{
+        // fetch options for provider type
+        int bHardwareToken = (dlg_radiobutton_get(capid->capi_provider_radio, dlg) == 0);
+
+		// special alert about unusual types
+		const char* szAlgId = szAlgTable[dlg_listbox_index(capid->capi_algo_combobox, dlg)];
+		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
+			MessageBoxW(NULL, L"PuTTY CAC supports the selected algorithm but many security tokens " \
+				L"do not. As a result, key creation may fail. Do you wish to continue?",
+				L"CAPI Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+		char* szSubjectName = dlg_editbox_get(capid->capi_name_text, dlg);
+		if (strlen(szSubjectName) == 0)
+		{
+			MessageBoxW(NULL, L"You must specify a subject name for the certificate.",
+				L"No Subject Name", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			sfree(szSubjectName);
+			return;
+		}
+
+        // attempt to create certificate
+        cert_set_busy_cursor(dlg->hwnd, TRUE);
+        char* szCert = cert_capi_create_key(szAlgId, szSubjectName, bHardwareToken);
+        cert_set_busy_cursor(dlg->hwnd, FALSE);
+        if (szCert != NULL)
+        {
+            if (MessageBoxW(NULL, L"Certificate was successfully created. " \
+                L"Do you want to assign the new certificate to the current session?",
+                L"CAPI Certificate Creation Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+            {
+                conf_set_str(conf, CONF_cert_fingerprint, szCert);
+                conf_set_bool(conf, CONF_cert_attempt_auth, 1);                   
+            }
+            sfree(szCert);
+        }
+        else
+        {
+            MessageBoxW(NULL, L"PuTTY could not create the certificate. " \
+                L"For hardware tokens, verify that a compatible token is attached. You may " \
+                L"have also incorrectly entered the PIN incorrectly " \
+                L"or the token may not support the selected algorithm.",
+                L"CAPI Certificate Creation Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+        }
+
+		sfree(szSubjectName);
+	}
+
+	// handle capi key delete button press
+	if (ctrl == capid->capi_delete_key_button && event == EVENT_ACTION)
+	{
+		char* szCert = cert_prompt(IDEN_CAPI, FALSE,
+			L"Select a CAPI key to remove. If this key on a smart card or token, " \
+			L"PuTTY will attempt to delete it from there as well.");
+		if (szCert == NULL) return;
+
+		cert_capi_delete_key(szCert);
+		sfree(szCert);
+	}
+
+	// handle oepn certificate store button press
+	if (ctrl == capid->cert_store_button && event == EVENT_ACTION)
+	{
+		ShellExecuteW(NULL, L"open", L"certmgr.msc", NULL, NULL, SW_SHOWNORMAL);
+	}
+
+	// handle default radio bottom selection
+	if (ctrl == capid->capi_provider_radio && event == EVENT_REFRESH)
+	{
+		dlg_radiobutton_set(ctrl, dlg, 0);
+	}
+}
+
+void cert_x509_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	// Global setting shared by PuTTY and Pageant, not per-session
+	if (event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_auth_x509_enabled(CERT_QUERY));
+	if (event == EVENT_VALCHANGE)
+		cert_auth_x509_enabled(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+}
+
+struct portable_data {
+	dlgcontrol* portable_export_button;
+	dlgcontrol* portable_import_button;
+	dlgcontrol* portable_path_text;
+};
+
+void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	struct portable_data* portd = (struct portable_data*)ctrl->context.p;
+	(void)data;
+
+	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
+	{
+		WCHAR sPathW[MAX_PATH];
+		char sPathA[MAX_PATH];
+		if (cert_portable_get_settings_path(sPathW))
+			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
+		else
+			strcpy(sPathA, "<path unavailable>");
+		dlg_text_set(portd->portable_path_text, dlg, sPathA);
+	}
+
+	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)
+	{
+		if (cert_portable_enabled())
+		{
+			MessageBoxW(NULL,
+				L"Cannot export settings because putty.dat already exists.\n\n"
+				L"Close all PuTTY-CAC program and then remove or rename putty.dat before exporting registry settings.",
+				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+
+		if (cert_portable_export())
+		{
+			if (MessageBoxW(NULL,
+					L"Settings exported to putty.dat successfully.\n\n"
+					L"Restart PuTTY to begin using the portable settings file?",
+					L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
+			{
+				WCHAR sExe[MAX_PATH];
+				STARTUPINFOW si = { .cb = sizeof(si) };
+				PROCESS_INFORMATION pi = {0};
+				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
+					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+				ExitProcess(0);
+			}
+		}
+		else
+			MessageBoxW(NULL, L"Failed to export settings to putty.dat.",
+				L"PuTTY-CAC", MB_OK | MB_ICONERROR);
+	}
+
+	if (ctrl == portd->portable_import_button && event == EVENT_ACTION)
+	{
+		if (!cert_portable_settings_exists())
+		{
+			MessageBoxW(NULL,
+				L"Cannot import settings because putty.dat does not exist.",
+				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+
+		if (MessageBoxW(NULL,
+				L"Import settings from putty.dat into the Windows registry?\n\n"
+				L"Existing settings under HKCU\\Software\\SimonTatham will be updated.\n\n"
+				L"Warning: PuTTY-CAC will continue to use putty.dat while it exists. "
+				L"Close all PuTTY program and then remove or rename putty.dat for the imported registry "
+				L"settings to take effect.",
+				L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
+		{
+			if (cert_portable_import())
+				MessageBoxW(NULL, L"Settings imported from putty.dat successfully.",
+					L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			else
+				MessageBoxW(NULL,
+					L"Failed to import settings. Ensure putty.dat exists and is valid.",
+					L"PuTTY-CAC", MB_OK | MB_ICONERROR);
+		}
+	}
+}
 #endif // PUTTY_CAC
 
 #define PRINTER_DISABLED_STRING "None (printing disabled)"
@@ -790,445 +1227,6 @@ struct sessionsaver_data {
     bool midsession;
     char *savedsession;     /* the current contents of ssd->editbox */
 };
-
-#ifdef PUTTY_CAC
-struct cert_data {
-	dlgcontrol* cert_set_pkcs_button, * cert_set_fido_button, * cert_set_capi_button, * cert_clear_button, * cert_view_button,
-		* cert_thumbprint_text, * cert_copy_clipboard_button, * cert_auth_checkbox;
-};
-
-void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	Conf* conf = (Conf*)data;
-	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
-
-	// use the clear button initialization to prepopulate the thumbprint field
-	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		if (cert_is_certpath(szCert))
-		{
-			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		}
-	}
-
-	// handle copy clipboard button press
-	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
-		if (szKeyString == NULL) return;
-		cert_copy_to_clipboard(dlg->hwnd, szKeyString);
-		sfree(szKeyString);
-	}
-
-	// handle view clipboard button press
-	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		cert_display_cert(szCert, NULL);
-	}
-
-	// handle certificate clear button press
-	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
-	{
-		dlg_text_set(certd->cert_thumbprint_text, dlg, "<no certificate / key selected>");
-		conf_set_str(conf, CONF_cert_fingerprint, "");
-		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
-	}
-
-	// handle certificate set button press
-	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
-		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
-		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
-	if (szProvider != NULL && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(szProvider, FALSE, NULL);
-		if (szCert == NULL) return;
-		conf_set_str(conf, CONF_cert_fingerprint, szCert);
-		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
-		if (ctrl == certd->cert_set_pkcs_button)
-		{
-			char* equals = strrchr(szCert, '=');
-			if (equals != NULL) *equals = '\0';
-		}
-		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		sfree(szCert);
-	}
-}
-
-struct fido_data {
-	dlgcontrol* fido_create_key_button, * fido_delete_key_button, * fido_import_key_button, * fido_import_ssh_button,
-        * fido_clear_key_button, * fido_algo_combobox, * fido_display_text, * fido_app_text, * fido_verification_radio, * fido_resident_radio;
-};
-
-void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-
-	Conf* conf = (Conf*)data;
-	struct fido_data* fidod = (struct fido_data*)ctrl->context.p;
-	static const char* szAlgTable[] = {
-		"ecdsa-sha2-nistp256",
-		"ecdsa-sha2-nistp384",
-		"ecdsa-sha2-nistp521",
-		"ssh-ed25519"
-	};
-
-	// handle fido key clear button press
-	if (ctrl == fidod->fido_clear_key_button && event == EVENT_ACTION)
-	{
-		fido_clear_keys();
-	}
-
-	// handle fido key import button press
-	if (ctrl == fidod->fido_import_key_button && event == EVENT_ACTION)
-	{
-		fido_import_keys();
-	}
-
-    // handle fido ssh key import button press
-    if (ctrl == fidod->fido_import_ssh_button && event == EVENT_ACTION)
-    {
-        char * szAppId = fido_import_openssh_key();
-        if (szAppId != NULL) 
-        {
-            // alert user of success and ask about assignment
-            if (MessageBoxW(NULL, L"FIDO OpenSSH key import was successful " \
-                L"and has been added to the FIDO cache. Do you want to assign the key to the current session?",
-                L"FIDO OpenSSH Key Import Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-            {
-                char* szCert = dupprintf("FIDO:%s", szAppId);
-                conf_set_str(conf, CONF_cert_fingerprint, szCert);
-                conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-                sfree(szCert);
-            }
-            sfree(szAppId);
-        }
-        else
-        {
-            MessageBoxW(NULL, L"No file was selected or the selected file could not be read.",
-                L"FIDO OpenSSH Key Import Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-        }
-    }
-
-	// handle fido key create button press
-	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
-	{
-		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
-		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
-			MessageBoxW(NULL, L"PuTTY CAC supports selected algorithm but most security tokens " \
-				L"do not. As a result, key creation may fail or you may see repeated, unresolvable PIN prompts " \
-				L"during creation even though you are typing the correct PIN. Do you wish to continue?",
-				L"FIDO Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
-
-		// display name
-		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
-		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
-			MessageBoxW(NULL, L"The value provided for display name is not valid. " \
-				L"This value cannot be blank. " \
-				L"Please check this value and try again.",
-				L"FIDO Key Creation Parameters Invalid", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			if (szDisplayName != NULL) sfree(szDisplayName);
-			return;
-		}
-
-		// sanity check on parameters
-		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
-		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
-		{
-			MessageBoxW(NULL, L"The value provided for application name is not valid. " \
-				L"This value must begin for 'ssh:' for compatibility reasons. " \
-				L"Please check this value and try again.",
-				L"FIDO Key Creation Parameters Invalid", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			sfree(szDisplayName);
-			if (szAppId != NULL) sfree(szAppId);
-			return;
-		}
-
-		// fetch options from resident key and verification boxes
-		int bResidentKey = (dlg_radiobutton_get(fidod->fido_resident_radio, dlg) == 0);
-		int bVerificationRequired = (dlg_radiobutton_get(fidod->fido_verification_radio, dlg) == 1);
-
-		// attempt to create key
-		cert_set_busy_cursor(dlg->hwnd, TRUE);
-		HRESULT result = fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired);
-		cert_set_busy_cursor(dlg->hwnd, FALSE);
-		if (result == S_OK)
-		{
-			// alert user of success and ask about assignment
-			if (MessageBoxW(NULL, L"FIDO key creation was successful and has been added to the FIDO cache. " \
-				L"Do you want to assign the new key to the current session?",
-				L"FIDO Key Creation Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-			{
-				char* szCert = dupprintf("FIDO:%s", szAppId);
-				conf_set_str(conf, CONF_cert_fingerprint, szCert);
-				conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-				sfree(szCert);
-			}
-		}
-		else if (FAILED(result)) MessageBoxW(NULL, L"PuTTY could not create or save the key. Check the token, PIN, "
-			L"and whether the saved credential changed during creation.",
-			L"FIDO Key Creation Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-
-		sfree(szDisplayName);
-		sfree(szAppId);
-	}
-
-	// handle fido key delete button press
-	if (ctrl == fidod->fido_delete_key_button && event == EVENT_ACTION)
-	{
-		fido_delete_key();
-	}
-
-	// handle key algorithm key combo box population
-	if (ctrl == fidod->fido_algo_combobox && event == EVENT_REFRESH)
-	{
-		dlg_update_start(ctrl, dlg);
-		dlg_listbox_clear(ctrl, dlg);
-		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
-			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
-		dlg_listbox_select(ctrl, dlg, 0);
-		dlg_update_done(ctrl, dlg);
-	}
-
-	// default text for display name
-	if (ctrl == fidod->fido_display_text && event == EVENT_REFRESH)
-	{
-		dlg_editbox_set(ctrl, dlg, "SSH FIDO Key");
-	}
-
-	// default text for application name
-	if (ctrl == fidod->fido_app_text && event == EVENT_REFRESH)
-	{
-		dlg_editbox_set(ctrl, dlg, "ssh:");
-	}
-
-	// handle default radio bottom selection
-	if (ctrl == fidod->fido_resident_radio && event == EVENT_REFRESH ||
-		ctrl == fidod->fido_verification_radio && event == EVENT_REFRESH)
-	{
-		dlg_radiobutton_set(ctrl, dlg, 0);
-	}
-}
-
-struct capi_data {
-	dlgcontrol* capi_create_key_button, * capi_delete_key_button, * capi_provider_radio, * capi_algo_combobox,
-		* capi_name_text, * capi_no_expired_checkbox, * capi_smartcard_only_checkbox, * capi_trusted_certs_checkbox,
-		* cert_store_button;
-};
-
-void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	Conf* conf = (Conf*)data;
-
-	struct capi_data* capid = (struct capi_data*)ctrl->context.p;
-	static const char* szAlgTable[] = {
-		"rsa-1024",
-		"rsa-2048",
-		"rsa-3072",
-		"rsa-4096",
-		"ecdsa-sha2-nistp256",
-		"ecdsa-sha2-nistp384",
-		"ecdsa-sha2-nistp521"
-	};
-
-	// handle certificate filter - ignore expired
-	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_ignore_expired_certs(CERT_QUERY));
-	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_VALCHANGE)
-		cert_ignore_expired_certs(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle certificate filter - smartcard only expired
-	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_smartcard_certs_only(CERT_QUERY));
-	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_VALCHANGE)
-		cert_smartcard_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle certificate filter - trusted only
-	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_trusted_certs_only(CERT_QUERY));
-	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_VALCHANGE)
-		cert_trusted_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle key algorithm key combo box population
-	if (ctrl == capid->capi_algo_combobox && event == EVENT_REFRESH)
-	{
-		dlg_update_start(ctrl, dlg);
-		dlg_listbox_clear(ctrl, dlg);
-		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
-			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
-		dlg_listbox_select(ctrl, dlg, 1);
-		dlg_update_done(ctrl, dlg);
-	}
-
-	// handle capi key create button press
-	if (ctrl == capid->capi_create_key_button && event == EVENT_ACTION)
-	{
-        // fetch options for provider type
-        int bHardwareToken = (dlg_radiobutton_get(capid->capi_provider_radio, dlg) == 0);
-
-		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(capid->capi_algo_combobox, dlg)];
-		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
-			MessageBoxW(NULL, L"PuTTY CAC supports the selected algorithm but many security tokens " \
-				L"do not. As a result, key creation may fail. Do you wish to continue?",
-				L"CAPI Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
-
-		char* szSubjectName = dlg_editbox_get(capid->capi_name_text, dlg);
-		if (strlen(szSubjectName) == 0)
-		{
-			MessageBoxW(NULL, L"You must specify a subject name for the certificate.",
-				L"No Subject Name", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			sfree(szSubjectName);
-			return;
-		}
-
-        // attempt to create certificate
-        cert_set_busy_cursor(dlg->hwnd, TRUE);
-        char* szCert = cert_capi_create_key(szAlgId, szSubjectName, bHardwareToken);
-        cert_set_busy_cursor(dlg->hwnd, FALSE);
-        if (szCert != NULL)
-        {
-            if (MessageBoxW(NULL, L"Certificate was successfully created. " \
-                L"Do you want to assign the new certificate to the current session?",
-                L"CAPI Certificate Creation Successful", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-            {
-                conf_set_str(conf, CONF_cert_fingerprint, szCert);
-                conf_set_bool(conf, CONF_cert_attempt_auth, 1);                   
-            }
-            sfree(szCert);
-        }
-        else
-        {
-            MessageBoxW(NULL, L"PuTTY could not create the certificate. " \
-                L"For hardware tokens, verify that a compatible token is attached. You may " \
-                L"have also incorrectly entered the PIN incorrectly " \
-                L"or the token may not support the selected algorithm.",
-                L"CAPI Certificate Creation Failed", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-        }
-
-		sfree(szSubjectName);
-	}
-
-	// handle capi key delete button press
-	if (ctrl == capid->capi_delete_key_button && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(IDEN_CAPI, FALSE,
-			L"Select a CAPI key to remove. If this key on a smart card or token, " \
-			L"PuTTY will attempt to delete it from there as well.");
-		if (szCert == NULL) return;
-
-		cert_capi_delete_key(szCert);
-		sfree(szCert);
-	}
-
-	// handle oepn certificate store button press
-	if (ctrl == capid->cert_store_button && event == EVENT_ACTION)
-	{
-		ShellExecuteW(NULL, L"open", L"certmgr.msc", NULL, NULL, SW_SHOWNORMAL);
-	}
-
-	// handle default radio bottom selection
-	if (ctrl == capid->capi_provider_radio && event == EVENT_REFRESH)
-	{
-		dlg_radiobutton_set(ctrl, dlg, 0);
-	}
-}
-
-void cert_x509_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	// Global setting shared by PuTTY and Pageant, not per-session
-	if (event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_auth_x509_enabled(CERT_QUERY));
-	if (event == EVENT_VALCHANGE)
-		cert_auth_x509_enabled(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-}
-
-struct portable_data {
-	dlgcontrol* portable_export_button;
-	dlgcontrol* portable_import_button;
-	dlgcontrol* portable_path_text;
-};
-
-void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	struct portable_data* portd = (struct portable_data*)ctrl->context.p;
-	(void)data;
-
-	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
-	{
-		WCHAR sPathW[MAX_PATH];
-		char sPathA[MAX_PATH];
-		if (cert_portable_get_settings_path(sPathW))
-			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
-		else
-			strcpy(sPathA, "<path unavailable>");
-		dlg_text_set(portd->portable_path_text, dlg, sPathA);
-	}
-
-	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)
-	{
-		if (cert_portable_enabled())
-		{
-			MessageBoxW(NULL,
-				L"Cannot export settings because putty.dat already exists.\n\n"
-				L"Close all PuTTY-CAC program and then remove or rename putty.dat before exporting registry settings.",
-				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
-			return;
-		}
-
-		if (cert_portable_export())
-		{
-			if (MessageBoxW(NULL,
-					L"Settings exported to putty.dat successfully.\n\n"
-					L"Restart PuTTY to begin using the portable settings file?",
-					L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
-			{
-				WCHAR sExe[MAX_PATH];
-				STARTUPINFOW si = { .cb = sizeof(si) };
-				PROCESS_INFORMATION pi = {0};
-				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
-					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-				ExitProcess(0);
-			}
-		}
-		else
-			MessageBoxW(NULL, L"Failed to export settings to putty.dat.",
-				L"PuTTY-CAC", MB_OK | MB_ICONERROR);
-	}
-
-	if (ctrl == portd->portable_import_button && event == EVENT_ACTION)
-	{
-		if (!cert_portable_settings_exists())
-		{
-			MessageBoxW(NULL,
-				L"Cannot import settings because putty.dat does not exist.",
-				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
-			return;
-		}
-
-		if (MessageBoxW(NULL,
-				L"Import settings from putty.dat into the Windows registry?\n\n"
-				L"Existing settings under HKCU\\Software\\SimonTatham will be updated.\n\n"
-				L"Warning: PuTTY-CAC will continue to use putty.dat while it exists. "
-				L"Close all PuTTY program and then remove or rename putty.dat for the imported registry "
-				L"settings to take effect.",
-				L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
-		{
-			if (cert_portable_import())
-				MessageBoxW(NULL, L"Settings imported from putty.dat successfully.",
-					L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
-			else
-				MessageBoxW(NULL,
-					L"Failed to import settings. Ensure putty.dat exists and is valid.",
-					L"PuTTY-CAC", MB_OK | MB_ICONERROR);
-		}
-	}
-}
-#endif // PUTTY_CAC
 
 static void sessionsaver_data_free(void *ssdv)
 {
