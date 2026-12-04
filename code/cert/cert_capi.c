@@ -66,72 +66,33 @@ static BOOL cert_capi_open_ncrypt_key(PCCERT_CONTEXT pCertCtx, PCRYPT_KEY_PROV_I
 	return FALSE;
 }
 
-// smart card keys whose provider pin cache is cleared when a token is removed
-typedef struct HELD_KEY
+// certs whose cached pin was cleared since a token was last removed; NULL until one is removed
+static strbuf* ClearedCerts = NULL;
+
+void cert_capi_expire_pins(void)
 {
-	struct HELD_KEY* NextItem;
-	LPSTR szCert;
-	NCRYPT_PROV_HANDLE hProvider;
-	NCRYPT_KEY_HANDLE hKey;
-}
-HELD_KEY;
-
-static HELD_KEY* HeldKeyList = NULL;
-
-void cert_capi_hold_key(LPCSTR szCert)
-{
-	for (HELD_KEY* hCurItem = HeldKeyList; hCurItem != NULL; hCurItem = hCurItem->NextItem)
-	{
-		if (strcmp(hCurItem->szCert, szCert) == 0) return;
-	}
-
-	HCERTSTORE hCertStore = NULL;
-	PCCERT_CONTEXT pCertCtx = NULL;
-	cert_capi_load_cert(szCert, &pCertCtx, &hCertStore);
-	if (pCertCtx == NULL) return;
-
-	PCRYPT_KEY_PROV_INFO pProviderInfo = NULL;
-	DWORD iProviderInfoSize = 0;
-	NCRYPT_PROV_HANDLE hProvider = 0;
-	NCRYPT_KEY_HANDLE hKey = 0;
-	if (CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &iProviderInfoSize) != FALSE &&
-		CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID,
-			(pProviderInfo = (PCRYPT_KEY_PROV_INFO)snewn(iProviderInfoSize, BYTE)), &iProviderInfoSize) != FALSE)
-	{
-		// handle needs the silent flag as otherwise an "insert card" dialog appears when clearing the cached pin
-		DWORD iOpenFlags = NCRYPT_SILENT_FLAG | ((pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? NCRYPT_MACHINE_KEY_FLAG : 0);
-		DWORD iKeySpec = pProviderInfo->dwKeySpec == CERT_NCRYPT_KEY_SPEC ? 0 : pProviderInfo->dwKeySpec;
-		if (NCryptOpenStorageProvider(&hProvider, MS_SMART_CARD_KEY_STORAGE_PROVIDER, 0) == ERROR_SUCCESS &&
-			NCryptOpenKey(hProvider, &hKey, pProviderInfo->pwszContainerName, iKeySpec, iOpenFlags) == ERROR_SUCCESS)
-		{
-			HELD_KEY* hItem = snew(HELD_KEY);
-			hItem->szCert = dupstr(szCert);
-			hItem->hProvider = hProvider;
-			hItem->hKey = hKey;
-			hItem->NextItem = HeldKeyList;
-			HeldKeyList = hItem;
-		}
-	}
-
-	if (hKey == 0 && hProvider != 0) NCryptFreeObject(hProvider);
-	CertFreeCertificateContext(pCertCtx);
-	CertCloseStore(hCertStore, 0);
-	if (pProviderInfo != NULL) sfree(pProviderInfo);
+	if (ClearedCerts == NULL) ClearedCerts = strbuf_new();
+	strbuf_clear(ClearedCerts);
 }
 
-void cert_capi_clear_held_pins(void)
+// Clear a pin that Windows cached for a smart card key before a token was removed.
+static void cert_capi_clear_expired_pin(LPCSTR szCert, NCRYPT_PROV_HANDLE hProvider, NCRYPT_KEY_HANDLE hKey)
 {
-	while (HeldKeyList != NULL)
+	if (ClearedCerts == NULL) return;
+	for (LPCSTR szItem = ClearedCerts->s; *szItem != '\0'; szItem += strlen(szItem) + 1)
 	{
-		HELD_KEY* hItem = HeldKeyList;
-		HeldKeyList = hItem->NextItem;
-		// Setting the pin to NULL clears the cache without presenting a pin to the card.
-		// With the card removed the provider clears the cache first and then reports the missing card, so the return value is ignored.
-		NCryptSetProperty(hItem->hKey, NCRYPT_PIN_PROPERTY, NULL, 0, NCRYPT_SILENT_FLAG);
-		NCryptFreeObject(hItem->hKey);
-		NCryptFreeObject(hItem->hProvider);
-		sfree(hItem->szCert);
-		sfree(hItem);
+		if (strcmp(szItem, szCert) == 0) return;
+	}
+
+	// other vendors' providers may not treat a null pin as a request to clear the cache
+	WCHAR szProvider[128];
+	DWORD iSize = 0;
+	if (NCryptGetProperty(hProvider, NCRYPT_NAME_PROPERTY,
+			(PBYTE)szProvider, sizeof(szProvider), &iSize, 0) == ERROR_SUCCESS &&
+		wcscmp(szProvider, MS_SMART_CARD_KEY_STORAGE_PROVIDER) == 0 &&
+		NCryptSetProperty(hKey, NCRYPT_PIN_PROPERTY, NULL, 0, 0) == ERROR_SUCCESS)
+	{
+		put_asciz(ClearedCerts, szCert);
 	}
 }
 
@@ -271,6 +232,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
+			cert_capi_clear_expired_pin(userkey->comment, hNCryptProv, hNCryptKey);
+
 			// set pin prompt
 			widePin = TRUE;
 			if (cert_cache_enabled(CERT_QUERY) && (pin = cert_pin(userkey->comment, TRUE, NULL)) != NULL)

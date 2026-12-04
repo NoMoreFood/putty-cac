@@ -97,9 +97,6 @@ static int initial_menuitems_count;
 #define IDM_TRUSTED  0x01A0
 #define IDM_PINFORGET 0x01B0
 
-// GUID_DEVINTERFACE_SMARTCARD_READER
-static const GUID SmartCardReaderGuid = { 0x50DD5230, 0xBA8A, 0x11D1, { 0xBF, 0x5D, 0x00, 0x00, 0xF8, 0x05, 0xF5, 0x30 } };
-
 static char *load_remembered_providers(void)
 {
     DWORD size = 0;
@@ -1440,16 +1437,29 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
     switch (message) {
       case WM_CREATE:
         msgTaskbarCreated = RegisterWindowMessage(_T("TaskbarCreated"));
-        break;
 #ifdef PUTTY_CAC
-      case WM_DEVICECHANGE: {
-        PDEV_BROADCAST_HDR pHeader = (PDEV_BROADCAST_HDR)lParam;
-        BOOL bReaderRemoved = wParam == DBT_DEVICEREMOVECOMPLETE && pHeader != NULL && pHeader->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE;
-        if (bReaderRemoved && cert_forget_pin_on_removal(CERT_QUERY))
-            cert_forget_pins();
+        {
+            DEV_BROADCAST_DEVICEINTERFACE filter = {
+                .dbcc_size = sizeof(filter),
+                .dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE,
+                /* GUID_DEVINTERFACE_SMARTCARD_READER */
+                .dbcc_classguid = {0x50DD5230, 0xBA8A, 0x11D1, {
+                    0xBF, 0x5D, 0x00, 0x00, 0xF8, 0x05, 0xF5, 0x30}},
+            };
+            RegisterDeviceNotification(hwnd, &filter,
+                                       DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
         break;
-      }
+      case WM_DEVICECHANGE:
+        if (wParam == DBT_DEVICEREMOVECOMPLETE && lParam &&
+            ((DEV_BROADCAST_HDR *)lParam)->dbch_devicetype ==
+                DBT_DEVTYP_DEVICEINTERFACE &&
+            cert_forget_pin_on_removal(CERT_QUERY)) {
+            cert_pin_clear(NULL);
+            cert_capi_expire_pins();
+        }
 #endif // PUTTY_CAC
+        break;
       default:
         if (message==msgTaskbarCreated) {
             /*
@@ -2015,13 +2025,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
                                   CW_USEDEFAULT, CW_USEDEFAULT,
                                   100, 100, NULL, NULL, inst, NULL);
         winselgui_set_hwnd(traywindow);
-#ifdef PUTTY_CAC
-        DEV_BROADCAST_DEVICEINTERFACE tFilter = { 0 };
-        tFilter.dbcc_size = sizeof(tFilter);
-        tFilter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
-        tFilter.dbcc_classguid = SmartCardReaderGuid;
-        RegisterDeviceNotification(traywindow, &tFilter, DEVICE_NOTIFY_WINDOW_HANDLE);
-#endif // PUTTY_CAC
 
         /*
          * Initialise the cross-platform Pageant code.
@@ -2238,7 +2241,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 	AppendMenu(systray_menu, cert_menu_flags(cert_auto_load_certs), IDM_AUTOCERT, "Autoload Certs && Keys");
 	AppendMenu(systray_menu, cert_menu_flags(cert_save_cert_list_enabled), IDM_SAVELIST, "Remember Certs && Keys");
 	AppendMenu(systray_menu, cert_menu_flags(cert_cache_enabled), IDM_PINCACHE, "Force PIN Caching");
-	AppendMenu(systray_menu, cert_menu_flags(cert_forget_pin_on_removal), IDM_PINFORGET, "Forget PIN When Key Removed");
+	AppendMenu(systray_menu, cert_menu_flags(cert_forget_pin_on_removal), IDM_PINFORGET, "Forget PIN On Token Removal");
 	AppendMenu(systray_menu, cert_menu_flags(cert_auth_prompting), IDM_CERTAUTH, "Cert && Key Auth Prompting");
 	AppendMenu(systray_menu, cert_menu_flags(cert_auth_x509_enabled), IDM_X509AUTH, "Attempt X.509v3 Cert Auth");
 	AppendMenu(systray_menu, MF_SEPARATOR, 0, NULL);

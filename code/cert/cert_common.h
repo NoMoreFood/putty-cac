@@ -133,10 +133,9 @@ EXTERN LPBYTE cert_get_hash(LPCSTR szAlgo, LPCBYTE pDataToHash, DWORD iDataToHas
 EXTERN PVOID cert_pin(LPCSTR szCert, BOOL bWide, PBOOL pbCached);
 EXTERN void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin);
 EXTERN VOID cert_pin_clear(LPCSTR szCert);
-EXTERN VOID cert_forget_pins(void);
 EXTERN PVOID cert_prompt_pin(BOOL bWide);
+EXTERN void cert_capi_expire_pins(void);
 EXTERN BOOL cert_capi_delete_key(LPCSTR szCert);
-EXTERN void cert_capi_hold_key(LPCSTR szCert);
 EXTERN HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication,
 	BOOL bResidentKey, BOOL bUserVerification);
 EXTERN BOOL fido_delete_key(void);

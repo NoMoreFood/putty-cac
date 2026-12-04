@@ -1942,12 +1942,6 @@ void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin)
 	PinCacheList = hItem;
 }
 
-VOID cert_forget_pins(void)
-{
-	cert_pin_clear(NULL);
-	cert_capi_clear_held_pins();
-}
-
 VOID cert_registry_setting_set(LPCSTR sSetting, CERT_SETCMD iCommand)
 {
 	const DWORD iSetting = (iCommand == CERT_SET) ? TRUE : FALSE;
