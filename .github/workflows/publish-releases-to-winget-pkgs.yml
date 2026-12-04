@@ -16,48 +16,38 @@ jobs:
     outputs:
       version: ${{ steps.get-version.outputs.version }}
       tag: ${{ steps.get-version.outputs.tag }}
-      skip: ${{ steps.get-version.outputs.skip }}
     steps:
       - name: Get version
         id: get-version
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
-          $tag = "${{ inputs.tag || github.ref_name }}"
-          if ($tag -imatch '^(\d+\.\d+)u(\d+)$')
+          $tag = $env:RELEASE_TAG
+          if ($tag -imatch '\A([0-9]+\.[0-9]+)(?:u([0-9]+))?\z')
           {
-              $version = "$($Matches[1]).$($Matches[2]).0"
-              "version=$version" >> $env:GITHUB_OUTPUT
+              $update = $Matches[2] ?? '0'
+              "version=$($Matches[1]).$update.0" >> $env:GITHUB_OUTPUT
               "tag=$tag" >> $env:GITHUB_OUTPUT
-              "skip=false" >> $env:GITHUB_OUTPUT
-          }
-          elseif ($tag -imatch '^\d+\.\d+$')
-          {
-              $version = "$tag.0.0"
-              "version=$version" >> $env:GITHUB_OUTPUT
-              "tag=$tag" >> $env:GITHUB_OUTPUT
-              "skip=false" >> $env:GITHUB_OUTPUT
-          }
-          else
-          {
-              "skip=true" >> $env:GITHUB_OUTPUT
           }
         shell: pwsh
 
   publish-winget:
     needs: get-version
-    if: ${{ needs.get-version.outputs.skip != 'true' }}
+    if: ${{ needs.get-version.outputs.version != '' }}
     runs-on: windows-latest
     steps:
       - name: Submit to WinGet
         env:
+          RELEASE_TAG: ${{ needs.get-version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.get-version.outputs.version }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           $wc = "$env:TEMP\wingetcreate.exe"
           Invoke-WebRequest -Uri "https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe" -OutFile $wc -UseBasicParsing
-          $tag = "${{ needs.get-version.outputs.tag }}"
-          $version = "${{ needs.get-version.outputs.version }}"
+          $tag = $env:RELEASE_TAG
           $base = "https://github.com/NoMoreFood/putty-cac/releases/download/$tag"
           & $wc update NoMoreFood.PuTTY-CAC `
-            --version $version `
+            --version $env:RELEASE_VERSION `
             --urls "$base/puttycac-$tag-x64.msi|x64" "$base/puttycac-$tag-x86.msi|x86" "$base/puttycac-$tag-arm64.msi|arm64" `
             --token $env:WINGET_TOKEN `
             --submit
@@ -65,16 +55,18 @@ jobs:
 
   publish-chocolatey:
     needs: get-version
-    if: ${{ needs.get-version.outputs.skip != 'true' }}
+    if: ${{ needs.get-version.outputs.version != '' }}
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ needs.get-version.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.get-version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.get-version.outputs.tag }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Update package files
         run: |
-          $tag = "${{ needs.get-version.outputs.tag }}"
-          $version = "${{ needs.get-version.outputs.version }}"
+          $tag = $env:RELEASE_TAG
           $base = "https://github.com/NoMoreFood/putty-cac/releases/download/$tag"
           $x86Url = "$base/puttycac-$tag-x86.msi"
           $x64Url = "$base/puttycac-$tag-x64.msi"
@@ -94,12 +86,12 @@ jobs:
 
           $nuspecPath = "packager\chocolatey\putty cac.nuspec"
           [xml]$nuspec = Get-Content -LiteralPath $nuspecPath
-          $nuspec.package.metadata.version = $version
+          $nuspec.package.metadata.version = $env:RELEASE_VERSION
           $nuspec.Save((Resolve-Path $nuspecPath).Path)
         shell: pwsh
       - name: Build Chocolatey package
         run: |
-          $version = "${{ needs.get-version.outputs.version }}"
+          $version = $env:RELEASE_VERSION
           [xml]$nuspec = Get-Content -LiteralPath "packager\chocolatey\putty cac.nuspec"
           if ($nuspec.package.metadata.version -ne $version)
           {
