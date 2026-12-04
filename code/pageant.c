@@ -1126,6 +1126,8 @@ static void signop_coroutine(PageantAsyncOp *pao)
             strbuf_free(signature);
             goto respond;
         }
+        if (cert_is_capipath(so->provider_selector) && cert_forget_pin_on_removal(CERT_QUERY))
+            cert_capi_hold_key(so->provider_selector);
 
         response = strbuf_new();
         put_byte(response, SSH2_AGENT_SIGN_RESPONSE);

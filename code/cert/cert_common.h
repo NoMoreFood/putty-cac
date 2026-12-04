@@ -87,6 +87,7 @@ EXTERN BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext);
 EXTERN LPSTR cert_get_cert_thumbprint(LPCSTR szIden, PCCERT_CONTEXT pCertContext);
 EXTERN BOOL cert_save_cert_list_enabled(CERT_SETCMD iCommand);
 EXTERN BOOL cert_cache_enabled(CERT_SETCMD iCommand);
+EXTERN BOOL cert_forget_pin_on_removal(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auth_prompting(CERT_SETCMD iCommand);
 EXTERN BOOL cert_smartcard_certs_only(CERT_SETCMD iCommand);
 EXTERN BOOL cert_ignore_expired_certs(CERT_SETCMD iCommand);
@@ -132,8 +133,10 @@ EXTERN LPBYTE cert_get_hash(LPCSTR szAlgo, LPCBYTE pDataToHash, DWORD iDataToHas
 EXTERN PVOID cert_pin(LPCSTR szCert, BOOL bWide, PBOOL pbCached);
 EXTERN void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin);
 EXTERN VOID cert_pin_clear(LPCSTR szCert);
+EXTERN VOID cert_forget_pins(void);
 EXTERN PVOID cert_prompt_pin(BOOL bWide);
 EXTERN BOOL cert_capi_delete_key(LPCSTR szCert);
+EXTERN void cert_capi_hold_key(LPCSTR szCert);
 EXTERN HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication,
 	BOOL bResidentKey, BOOL bUserVerification);
 EXTERN BOOL fido_delete_key(void);
