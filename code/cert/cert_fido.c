@@ -485,8 +485,8 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	if (pAlgorithm == NULL) return NULL;
 
 	// Take a consistent snapshot before asking the authenticator to sign.
-	HANDLE mutex = cert_fido_cache_lock(NULL);
-	if (!mutex) return NULL;
+	HANDLE lock = cert_fido_cache_lock(NULL);
+	if (!lock) return NULL;
 	BYTE credentialId[FIDO_MAX_CREDID_LEN];
 	DWORD iCredentialIdLen = sizeof(credentialId);
 	LSTATUS idStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS, szAppIdUnicode,
@@ -494,7 +494,7 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	DWORD policy = 0, policySize = sizeof(policy);
 	LSTATUS policyStatus = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_USERVER, szAppIdUnicode,
 		RRF_RT_REG_DWORD, NULL, &policy, &policySize);
-	cert_fido_cache_unlock(mutex);
+	cert_fido_cache_unlock(lock);
 
 	if (idStatus == ERROR_FILE_NOT_FOUND || idStatus == ERROR_PATH_NOT_FOUND) iCredentialIdLen = 0;
 	else if (idStatus != ERROR_SUCCESS || !iCredentialIdLen) return NULL;
@@ -696,8 +696,8 @@ HCERTSTORE cert_fido_get_cert_store()
 		return hStoreHandle;
 	}
 
-	HANDLE mutex = cert_fido_cache_lock(NULL);
-	if (!mutex) {
+	HANDLE lock = cert_fido_cache_lock(NULL);
+	if (!lock) {
 		RegCloseKey(hEnumKey);
 		return hStoreHandle;
 	}
@@ -729,7 +729,7 @@ HCERTSTORE cert_fido_get_cert_store()
 		}
 	}
 
-	cert_fido_cache_unlock(mutex);
+	cert_fido_cache_unlock(lock);
 	RegCloseKey(hEnumKey);
 	return hStoreHandle;
 }
@@ -791,11 +791,11 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 	// Bind replacement approval to the credential present before the authenticator prompt.
 	BYTE id[FIDO_MAX_CREDID_LEN];
 	CRYPT_DATA_BLOB expected = { sizeof(id), id };
-	HANDLE mutex = cert_fido_cache_lock(NULL);
-	if (!mutex) return E_FAIL;
+	HANDLE lock = cert_fido_cache_lock(NULL);
+	if (!lock) return E_FAIL;
 	LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS, szAppIdUnicode, RRF_RT_REG_BINARY,
 		NULL, id, &expected.cbData);
-	cert_fido_cache_unlock(mutex);
+	cert_fido_cache_unlock(lock);
 	if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) expected.cbData = 0;
 	else if (status != ERROR_SUCCESS || !expected.cbData) return E_FAIL;
 	else if (MessageBoxW(cert_fido_get_assertion_hwnd(), L"Replace the saved credential for this application?",
@@ -1080,12 +1080,12 @@ VOID fido_clear_keys()
 		L"local administrative access to import again. Do you wish to continue?",
 		L"FIDO Cache Deletion Warning", MB_SYSTEMMODAL | MB_ICONINFORMATION | MB_YESNO) == IDYES)
 	{
-		HANDLE mutex = cert_fido_cache_lock(NULL);
-		if (!mutex) return;
+		HANDLE lock = cert_fido_cache_lock(NULL);
+		if (!lock) return;
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_PUBKEYS);
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_USERVER);
 		RegDeleteTreeW(HKEY_CURRENT_USER, FIDO_REG_CREDIDS);
-		cert_fido_cache_unlock(mutex);
+		cert_fido_cache_unlock(lock);
 	}
 }
 

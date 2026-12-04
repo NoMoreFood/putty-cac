@@ -19,6 +19,8 @@
 static const WCHAR sPuttyRoot[] = L"Software\\SimonTatham";
 static const WCHAR sSoftwareRoot[] = L"Software";
 
+#define FIDO_CACHE_LOCK_TIMEOUT_MS 2000
+
 static INIT_ONCE oInitOnce = INIT_ONCE_STATIC_INIT;
 static HKEY hPortableRoot = NULL;
 static WCHAR sPortablePath[MAX_PATH];
@@ -431,18 +433,38 @@ LPWSTR fido_get_user_id(void)
 	return sid;
 }
 
+static HANDLE cert_fido_portable_cache_lock(void)
+{
+	// Share the hive's lock across sessions and elevation, using the portable directory's permissions.
+	WCHAR path[MAX_PATH];
+	LPCWSTR slash = wcsrchr(sPortablePath, L'\\');
+	if (!slash || swprintf_s(path, _countof(path), L"%.*lsfido.lock",
+		(int)(slash - sPortablePath + 1), sPortablePath) <= 0) return NULL;
+
+	// Retry brief contention so a busy cache cannot stall the agent indefinitely.
+	ULONGLONG start = GetTickCount64();
+	do {
+		HANDLE lock = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+		if (lock != INVALID_HANDLE_VALUE) return lock;
+		if (GetLastError() != ERROR_SHARING_VIOLATION) return NULL;
+		Sleep(25);
+	} while (GetTickCount64() - start < FIDO_CACHE_LOCK_TIMEOUT_MS);
+	return NULL;
+}
+
 HANDLE cert_fido_cache_lock(LPCWSTR sid)
 {
+	if (cert_portable_enabled()) return cert_fido_portable_cache_lock();
+
 	// The importer and its caller need only wait and release rights, including across elevation.
-	BOOL portable = cert_portable_enabled();
 	LPWSTR current = sid ? NULL : fido_get_user_id();
 	if (!sid) sid = current;
 	WCHAR name[256], sddl[384];
 	PSECURITY_DESCRIPTOR sd = NULL;
 	BOOL ready = sid && swprintf_s(name, _countof(name), L"Global\\PuTTYCACFidoCredentialCache-%s",
-		portable ? L"Portable" : sid) > 0 &&
-		swprintf_s(sddl, _countof(sddl), L"D:P(A;;0x100001;;;%s)(A;;0x100001;;;BA)(A;;0x100001;;;SY)%s"
-			L"S:(ML;;NW;;;ME)", sid, portable ? L"(A;;0x100001;;;IU)" : L"") > 0 &&
+		sid) > 0 &&
+		swprintf_s(sddl, _countof(sddl), L"D:P(A;;0x100001;;;%s)(A;;0x100001;;;BA)(A;;0x100001;;;SY)"
+			L"S:(ML;;NW;;;ME)", sid) > 0 &&
 		ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL);
 	LocalFree(current);
 	if (!ready) return NULL;
@@ -450,17 +472,17 @@ HANDLE cert_fido_cache_lock(LPCWSTR sid)
 	HANDLE mutex = CreateMutexExW(&sa, name, 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
 	LocalFree(sd);
 	if (mutex) {
-		DWORD wait = WaitForSingleObject(mutex, INFINITE);
+		DWORD wait = WaitForSingleObject(mutex, FIDO_CACHE_LOCK_TIMEOUT_MS);
 		if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) return mutex;
 		CloseHandle(mutex);
 	}
 	return NULL;
 }
 
-void cert_fido_cache_unlock(HANDLE mutex)
+void cert_fido_cache_unlock(HANDLE lock)
 {
-	ReleaseMutex(mutex);
-	CloseHandle(mutex);
+	if (!cert_portable_enabled()) ReleaseMutex(lock);
+	CloseHandle(lock);
 }
 
 BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
@@ -478,8 +500,8 @@ BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buff
 		if (wcslen(sid) + _countof(FIDO_REG_ROOT) + 1 > _countof(path)) return FALSE;
 		swprintf_s(path, _countof(path), L"%s\\%s", sid, FIDO_REG_ROOT);
 	}
-	HANDLE mutex = cert_fido_cache_lock(sid);
-	if (!mutex) return FALSE;
+	HANDLE lock = cert_fido_cache_lock(sid);
+	if (!lock) return FALSE;
 	HKEY root = NULL;
 	BOOL success = FALSE;
 	HKEY user = sid ? HKEY_USERS : HKEY_CURRENT_USER;
@@ -527,11 +549,11 @@ BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buff
 			(same_id && values[0].present && values[0].old_len == key_len && !memcmp(&old_key, key, key_len))) break;
 
 		// Wait for the user's decision without blocking readers, then verify the approved snapshot.
-		cert_fido_cache_unlock(mutex);
-		mutex = NULL;
+		cert_fido_cache_unlock(lock);
+		lock = NULL;
 		if (MessageBoxW(GetForegroundWindow(), L"A different FIDO credential is saved for this application. "
 			L"Replace the saved credential?", L"Replace FIDO Credential", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)
-			!= IDYES || !(mutex = cert_fido_cache_lock(sid))) goto out;
+			!= IDYES || !(lock = cert_fido_cache_lock(sid))) goto out;
 	}
 
 	// Restore completed changes if a later value cannot be written.
@@ -552,7 +574,7 @@ BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buff
 
 out:
 	if (root) RegCloseKey(root);
-	if (mutex) cert_fido_cache_unlock(mutex);
+	if (lock) cert_fido_cache_unlock(lock);
 	return success;
 }
 

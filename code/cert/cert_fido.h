@@ -42,7 +42,7 @@ EXTERN HCERTSTORE cert_fido_get_cert_store();
 
 LPWSTR fido_get_user_id(void);
 HANDLE cert_fido_cache_lock(LPCWSTR sid);
-void cert_fido_cache_unlock(HANDLE mutex);
+void cert_fido_cache_unlock(HANDLE lock);
 BOOL cert_fido_update_cache(LPCWSTR sid, LPCWSTR app, const fido_public_key_buffer_t *key, DWORD key_len,
 	const BYTE *id, DWORD id_len, DWORD verification, const CRYPT_DATA_BLOB *expected);
 
