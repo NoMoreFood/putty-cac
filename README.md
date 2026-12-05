@@ -57,6 +57,7 @@ PuTTY executables (putty.exe, pageant.exe, psftp.exe) support the following addi
 * Automatically load any compatible CAPI certificates at startup: `-autoload`,`-autoloadoff`
 * Save key list between PuTTY executions: `-savecertlist`,`-savecertlistoff`
 * Enable supplementary PIN caching in Pageant: `-forcepincache`,`-forcepincacheoff`
+* Require PINs again in Pageant after a USB token such as a YubiKey is unplugged (does not apply to a card pulled from a reader that stays connected): `-forgetpinonremoval`,`-forgetpinonremovaloff`
 * Prompt when certificate signing operation is requested: `-certauthprompting`,`-certauthpromptingoff`
 * Attempt X.509v3 certificate authentication when the server advertises it per RFC 6187: `-x509`,`-x509off`
 * Offer certificates and FIDO keys before other keys held by Pageant, so they are tried before a server's authentication attempt limit is reached (applies when Pageant starts): `-providerkeysfirst`,`-providerkeysfirstoff`

@@ -66,6 +66,36 @@ static BOOL cert_capi_open_ncrypt_key(PCCERT_CONTEXT pCertCtx, PCRYPT_KEY_PROV_I
 	return FALSE;
 }
 
+// certs whose cached pin was cleared since a token was last removed; NULL until one is removed
+static strbuf* ClearedCerts = NULL;
+
+void cert_capi_expire_pins(void)
+{
+	if (ClearedCerts == NULL) ClearedCerts = strbuf_new();
+	strbuf_clear(ClearedCerts);
+}
+
+// Clear a pin that Windows cached for a smart card key before a token was removed.
+static void cert_capi_clear_expired_pin(LPCSTR szCert, NCRYPT_PROV_HANDLE hProvider, NCRYPT_KEY_HANDLE hKey)
+{
+	if (ClearedCerts == NULL) return;
+	for (LPCSTR szItem = ClearedCerts->s; *szItem != '\0'; szItem += strlen(szItem) + 1)
+	{
+		if (strcmp(szItem, szCert) == 0) return;
+	}
+
+	// other vendors' providers may not treat a null pin as a request to clear the cache
+	WCHAR szProvider[128];
+	DWORD iSize = 0;
+	if (NCryptGetProperty(hProvider, NCRYPT_NAME_PROPERTY,
+			(PBYTE)szProvider, sizeof(szProvider), &iSize, 0) == ERROR_SUCCESS &&
+		wcscmp(szProvider, MS_SMART_CARD_KEY_STORAGE_PROVIDER) == 0 &&
+		NCryptSetProperty(hKey, NCRYPT_PIN_PROPERTY, NULL, 0, 0) == ERROR_SUCCESS)
+	{
+		put_asciz(ClearedCerts, szCert);
+	}
+}
+
 void cert_capi_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* phStore)
 {
 	HCERTSTORE hStore = cert_capi_get_cert_store();
@@ -202,6 +232,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
+			cert_capi_clear_expired_pin(userkey->comment, hNCryptProv, hNCryptKey);
+
 			// set pin prompt
 			widePin = TRUE;
 			if (cert_cache_enabled(CERT_QUERY) && (pin = cert_pin(userkey->comment, TRUE, NULL)) != NULL)

@@ -2013,6 +2013,11 @@ BOOL cert_cache_enabled(CERT_SETCMD iCommand)
 	return bEnabled;
 }
 
+BOOL cert_forget_pin_on_removal(CERT_SETCMD iCommand)
+{
+	return cert_registry_setting("ForgetPinOnRemoval", iCommand);
+}
+
 BOOL cert_auth_prompting(CERT_SETCMD iCommand)
 {
 	return cert_registry_setting("CertAuthPrompting", iCommand);
@@ -2075,6 +2080,10 @@ BOOL cert_cmdline_parse(LPCSTR sCommand)
 	else if (!strcmp(sCommand, "-forcepincache") || !strcmp(sCommand, "-forcepincacheoff"))
 	{
 		cert_cache_enabled((!strcmp(sCommand, "-forcepincache")) ? CERT_SET : CERT_UNSET);
+	}
+	else if (!strcmp(sCommand, "-forgetpinonremoval") || !strcmp(sCommand, "-forgetpinonremovaloff"))
+	{
+		cert_forget_pin_on_removal((!strcmp(sCommand, "-forgetpinonremoval")) ? CERT_SET : CERT_UNSET);
 	}
 	else if (!strcmp(sCommand, "-certauthprompting") || !strcmp(sCommand, "-certauthpromptingoff"))
 	{
