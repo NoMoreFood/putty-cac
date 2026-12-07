@@ -194,6 +194,10 @@ struct ssh2_transport_state {
     ptrlen hostkeydata, sigdata;
     strbuf *hostkeyblob; /* used in server to construct host key to
                           * send to client; in client to check in rekeys */
+#ifdef PUTTY_CAC
+    strbuf *initial_hostkey_blob; /* immutable initial KEX host key blob */
+    strbuf *initial_kex_sig;      /* immutable initial KEX host key signature */
+#endif
     char *keystr;
     ssh_key *hkey;                     /* actual host key */
     unsigned hkflags;                  /* signing flags, used in server */

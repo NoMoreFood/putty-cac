@@ -52,6 +52,9 @@ struct ssh2_connection_state {
 
     ConnectionLayer cl;
     PacketProtocolLayer ppl;
+#ifdef PUTTY_CAC
+    PacketProtocolLayer *transport_layer;
+#endif
 };
 
 typedef void (*gr_handler_fn_t)(struct ssh2_connection_state *s,

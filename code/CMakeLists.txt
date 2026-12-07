@@ -97,6 +97,22 @@ add_executable(test_bpp
 target_link_libraries(test_bpp
   sshclient crypto network utils ${platform_libraries})
 
+if(PUTTY_CAC)
+add_executable(test_session_bind
+  test/test_session_bind.c
+  test/test_random.c
+  callback.c
+  stubs/no-logging.c
+  stubs/no-network.c
+  stubs/no-ldisc.c
+  stubs/no-timing.c
+  stubs/no-storage.c
+  stubs/no-ca-config.c
+  proxy/noproxy.c)
+target_link_libraries(test_session_bind
+  sshclient crypto network utils ${platform_libraries})
+endif()
+
 add_executable(test_host_strfoo
   utils/host_strchr_internal.c)
 target_compile_definitions(test_host_strfoo PRIVATE TEST)

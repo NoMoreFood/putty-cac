@@ -309,6 +309,11 @@ static void ssh_got_ssh_version(struct ssh_version_receiver *rcv,
                 &ssh->stats, transport_child_layer, NULL);
             ssh_connect_ppl(ssh, ssh->base_layer);
 
+#ifdef PUTTY_CAC
+            ssh2_connection_set_transport_layer(connection_layer,
+                                                ssh->base_layer);
+#endif
+
             if (userauth_layer)
                 ssh2_userauth_set_transport_layer(userauth_layer,
                                                   ssh->base_layer);

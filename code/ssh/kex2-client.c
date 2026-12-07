@@ -757,6 +757,15 @@ void ssh2kex_coroutine(struct ssh2_transport_state *s, bool *aborted)
             return;
 #endif
         }
+
+#ifdef PUTTY_CAC
+        if (!s->got_session_id && !s->initial_hostkey_blob) {
+            s->initial_hostkey_blob = strbuf_new();
+            ssh_key_public_blob(
+                s->hkey, BinarySink_UPCAST(s->initial_hostkey_blob));
+            s->initial_kex_sig = strbuf_dup(s->sigdata);
+        }
+#endif
     }
 
     s->keystr = s->hkey ? ssh_key_cache_str(s->hkey) : NULL;
