@@ -1281,3 +1281,19 @@ void ssh_spr_close(Ssh *ssh, SeatPromptResult spr, const char *context)
         sfree(err);
     }
 }
+
+#ifdef PUTTY_CAC
+strbuf *ssh2_agent_build_session_bind(
+    ptrlen hostkey, ptrlen session_id, ptrlen sig, bool is_forwarding)
+{
+    strbuf *req = strbuf_new_for_agent_query();
+    put_byte(req, SSH2_AGENTC_EXTENSION);
+    put_stringz(req, SSH_AGENT_SESSION_BIND_EXT);
+    put_stringpl(req, hostkey);
+    put_stringpl(req, session_id);
+    put_stringpl(req, sig);
+    put_bool(req, is_forwarding);
+    strbuf_finalise_agent_query(req);
+    return req;
+}
+#endif
