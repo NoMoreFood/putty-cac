@@ -164,15 +164,23 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	CK_FUNCTION_LIST_PTR pFunctionList = cert_pkcs_load_library(szLibrary);
 	if (pFunctionList == NULL) return NULL;
 
-	// handle lookup of rsa key
+	// Match the token public key to the selected certificate.
 	LPBYTE pLookupValue = NULL, pModulus = NULL;
 	BYTE pEncoded[4 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE];
 	CK_ULONG iLookupSize = 0;
 	CK_KEY_TYPE oType = 0;
 	CK_ATTRIBUTE_TYPE oAttribute = 0;
+	const cert_mldsa_params *mldsa = cert_mldsa_by_alg(userkey->key->vt);
 
-	// ecdsa
-	if (cert_keyalg_is_ecdsa(userkey->key->vt))
+	if (mldsa)
+	{
+		struct cert_mldsa_key *key = container_of(userkey->key, struct cert_mldsa_key, sshk);
+		oType = CKK_ML_DSA;
+		oAttribute = CKA_VALUE;
+		iLookupSize = mldsa->public_len;
+		pLookupValue = key->public_key->u;
+	}
+	else if (cert_keyalg_is_ecdsa(userkey->key->vt))
 	{
 		oType = CKK_EC;
 		oAttribute = CKA_EC_POINT;
@@ -277,12 +285,14 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	CK_ATTRIBUTE aFindPrivateCriteria[] = {
 		{ CKA_CLASS,    &iPrivateType,	sizeof(CK_OBJECT_CLASS) },
 		{ CKA_ID,		pSharedKeyId,	iSize },
+		{ CKA_KEY_TYPE, &oType, sizeof(oType) },
 	};
+	CK_ULONG privateCriteriaCount = mldsa ? _countof(aFindPrivateCriteria) : 2;
 
 	// attempt to lookup the private key without logging in
 	CK_OBJECT_HANDLE hPrivateKey;
 	CK_ULONG iCertListSize = 0;
-	if ((pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, _countof(aFindPrivateCriteria))) != CKR_OK ||
+	if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
 		pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
 		pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
 	{
@@ -344,7 +354,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 
 		// attempt to lookup the private key
 		iCertListSize = 0;
-		if ((pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, _countof(aFindPrivateCriteria))) != CKR_OK ||
+		if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
 			pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
 			pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
 		{
@@ -376,23 +386,20 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 		hSession, hPrivateKey, &tAlwaysAuthenticate, 1) == CKR_OK &&
 		tAlwaysAuthenticate.ulValueLen == sizeof(bAlwaysAuthenticateValue) && bAlwaysAuthenticateValue == CK_TRUE;
 
-	// the message to send contains the static sha1 oid header
-	// followed by a sha1 hash of the data sent from the host
-	DWORD iHashSize = 0;
-	LPBYTE pHashData = cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &iHashSize, TRUE);
-	if (pHashData == NULL)
+	// CKM_ML_DSA signs the complete message and defaults to an empty context.
+	DWORD inputLen = iDataToSignLen;
+	LPBYTE digest = mldsa ? NULL : cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, TRUE);
+	CK_BYTE_PTR input = mldsa ? (CK_BYTE_PTR)pDataToSign : digest;
+	if (input == NULL)
 	{
 		pFunctionList->C_CloseSession(hSession);
 		return NULL;
 	}
 
-	// setup the signature process to sign using the rsa private key on the card 
 	CK_MECHANISM tSignMech = { 0 };
-	tSignMech.mechanism = (oType == CKK_RSA) ? CKM_RSA_PKCS : CKM_ECDSA;
-	tSignMech.pParameter = NULL;
-	tSignMech.ulParameterLen = 0;
+	tSignMech.mechanism = mldsa ? CKM_ML_DSA : oType == CKK_RSA ? CKM_RSA_PKCS : CKM_ECDSA;
 
-	// create the hash value
+	// Sign with the token's private key.
 	CK_BYTE_PTR pSignature = NULL;
 	CK_ULONG iSignatureLen = 0;
 	CK_RV iResult = CKR_OK;
@@ -423,32 +430,26 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	}
 
 	if (iResult != CKR_OK ||
-		(iResult = pFunctionList->C_Sign(hSession, pHashData, iHashSize, NULL, &iSignatureLen)) != CKR_OK ||
-		(iResult = pFunctionList->C_Sign(hSession, pHashData, iHashSize,
+		(iResult = pFunctionList->C_Sign(hSession, input, inputLen, NULL, &iSignatureLen)) != CKR_OK ||
+		(mldsa && iSignatureLen != mldsa->signature_len) ||
+		(iResult = pFunctionList->C_Sign(hSession, input, inputLen,
 			pSignature = snewn(iSignatureLen, CK_BYTE), &iSignatureLen)) != CKR_OK)
 	{
-		// report signing errors
-		if (iResult == CKR_KEY_TYPE_INCONSISTENT)
+		// Let the SSH client or agent report ML-DSA failures without opening a modal dialog.
+		if (!mldsa)
 		{
-			LPCSTR szMessage = "The PKCS library reported the selected certificate cannot be used to sign data.";
+			LPCSTR szMessage = iResult == CKR_KEY_TYPE_INCONSISTENT ?
+				"The PKCS library reported the selected certificate cannot be used to sign data." :
+				"The PKCS library experienced an error attempting to perform a signing operation.";
 			MessageBox(NULL, szMessage, "PuTTY PKCS Signing Problem", MB_OK | MB_ICONERROR);
 		}
-		else
-		{
-			LPCSTR szMessage = "The PKCS library experienced an error attempting to perform a signing operation.";
-			MessageBox(NULL, szMessage, "PuTTY PKCS Signing Problem", MB_OK | MB_ICONERROR);
-		}
-
-		// something failed so cleanup signature
-		if (pSignature != NULL)
-		{
-			sfree(pSignature);
-			pSignature = NULL;
-		}
+		sfree(pSignature);
+		pSignature = NULL;
+		iSignatureLen = 0;
 	}
 
 	// return the signature to the caller
-	sfree(pHashData);
+	sfree(digest);
 	*iSigLen = iSignatureLen;
 	pFunctionList->C_CloseSession(hSession);
 	return pSignature;

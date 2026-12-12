@@ -254,7 +254,10 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		"rsa-4096",
 		"ecdsa-sha2-nistp256",
 		"ecdsa-sha2-nistp384",
-		"ecdsa-sha2-nistp521"
+		"ecdsa-sha2-nistp521",
+		"ssh-mldsa-44",
+		"ssh-mldsa-65",
+		"ssh-mldsa-87"
 	};
 
 	// handle certificate filter - ignore expired
@@ -281,7 +284,12 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		dlg_update_start(ctrl, dlg);
 		dlg_listbox_clear(ctrl, dlg);
 		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
-			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
+		{
+			const cert_mldsa_params *set = cert_mldsa_by_name(szAlgTable[iIndex]);
+			if (set && !CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)set->oid,
+				CRYPT_PUBKEY_ALG_OID_GROUP_ID | CRYPT_OID_DISABLE_SEARCH_DS_FLAG)) continue;
+			dlg_listbox_addwithid(ctrl, dlg, szAlgTable[iIndex], iIndex);
+		}
 		dlg_listbox_select(ctrl, dlg, 1);
 		dlg_update_done(ctrl, dlg);
 	}
@@ -293,8 +301,11 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
         int bHardwareToken = (dlg_radiobutton_get(capid->capi_provider_radio, dlg) == 0);
 
 		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(capid->capi_algo_combobox, dlg)];
-		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
+		int index = dlg_listbox_index(capid->capi_algo_combobox, dlg);
+		if (index < 0) return;
+		const char* szAlgId = szAlgTable[dlg_listbox_getid(capid->capi_algo_combobox, dlg, index)];
+		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 ||
+			strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0 || cert_mldsa_by_name(szAlgId)) &&
 			MessageBoxW(NULL, L"PuTTY CAC supports the selected algorithm but many security tokens " \
 				L"do not. As a result, key creation may fail. Do you wish to continue?",
 				L"CAPI Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;

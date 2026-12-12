@@ -196,9 +196,10 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDataToSignLen, int* iSigLen, LPCSTR sHashAlgName)
 {
 	// use flags to determine requested signature hash algorithm
-	DWORD iHashAlg;
-	LPCWSTR sHashAlgId;
-	if (!cert_hash_alg(sHashAlgName, 0, &iHashAlg, &sHashAlgId))
+	const cert_mldsa_params *mldsa = cert_mldsa_by_alg(userkey->key->vt);
+	DWORD iHashAlg = 0;
+	LPCWSTR sHashAlgId = NULL;
+	if (!mldsa && !cert_hash_alg(sHashAlgName, 0, &iHashAlg, &sHashAlgId))
 		return NULL;
 
 	// get a handle to the certificate
@@ -256,20 +257,24 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 				pPadInfo = &tInfo;
 			}
 
-			// hash and sign
-			DWORD iHashDataSize = 0;
-			LPBYTE pHashData = cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &iHashDataSize, FALSE);
-			if (pHashData != NULL &&
-				NCryptSignHash(hNCryptKey, pPadInfo, pHashData, iHashDataSize, NULL, 0, &iSig, iPadFlag) == ERROR_SUCCESS &&
-				NCryptSignHash(hNCryptKey, pPadInfo, pHashData, iHashDataSize, pSig = snewn(iSig, BYTE), iSig, &iSig, iPadFlag) == ERROR_SUCCESS)
+			// Pure ML-DSA takes the full SSH message and hashes it internally.
+			DWORD inputLen = iDataToSignLen;
+			LPBYTE digest = mldsa ? NULL :
+				cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, FALSE);
+			LPBYTE input = mldsa ? (LPBYTE)pDataToSign : digest;
+			if (input && NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
+					NULL, 0, &iSig, iPadFlag) == ERROR_SUCCESS &&
+				(!mldsa || iSig == mldsa->signature_len) &&
+				NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
+					pSig = snewn(iSig, BYTE), iSig, &iSig, iPadFlag) == ERROR_SUCCESS)
 			{
 				pSignedData = pSig;
 				*iSigLen = iSig;
 				pSig = NULL;
 			}
-			if (pHashData != NULL) { sfree(pHashData); }
+			sfree(digest);
 		}
-		else if (CryptAcquireContextW(&hCryptProv, pProviderInfo->pwszContainerName,
+		else if (!mldsa && CryptAcquireContextW(&hCryptProv, pProviderInfo->pwszContainerName,
 			pProviderInfo->pwszProvName, pProviderInfo->dwProvType,
 			(pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? CRYPT_MACHINE_KEYSET : 0) != FALSE)
 		{

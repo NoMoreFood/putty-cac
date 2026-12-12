@@ -28,7 +28,8 @@ EXTERN_C LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL 
 
     // determine bits and oid from passed strings
     DWORD iBits = 0;
-    if (false);
+    const cert_mldsa_params *mldsa = cert_mldsa_by_name(szAlgName);
+    if (mldsa) { iBits = mldsa->public_len * 8; sAlgOid = mldsa->oid; }
     else if (strcmp(szAlgName, "rsa-1024") == 0) { iBits = 1024; sAlgOid = szOID_RSA_RSA; }
     else if (strcmp(szAlgName, "rsa-2048") == 0) { iBits = 2048; sAlgOid = szOID_RSA_RSA; }
     else if (strcmp(szAlgName, "rsa-3072") == 0) { iBits = 3072; sAlgOid = szOID_RSA_RSA; }
@@ -105,7 +106,7 @@ EXTERN_C LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL 
         FAILED(oRequest->put_Issuer(oName)) ||
         FAILED(oRequest->put_NotBefore(iNotBefore)) ||
         FAILED(oRequest->put_NotAfter(iNotAfter)) ||
-        FAILED(oRequest->put_HashAlgorithm(GetObjectId(szOID_NIST_sha256))))
+        (!mldsa && FAILED(oRequest->put_HashAlgorithm(GetObjectId(szOID_NIST_sha256)))))
     {
         return NULL;
     }

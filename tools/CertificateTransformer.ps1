@@ -178,6 +178,28 @@ Function Global:Get-CertificateKeyString
             $Writer.Write($Params.Q.X)
             $Writer.Write($Params.Q.Y)
         } `
+        ElseIf ($CertObject.GetKeyAlgorithm() -match '^2\.16\.840\.1\.101\.3\.4\.3\.(17|18|19)$')
+        {
+            # ML-DSA public keys are single fixed-length SSH strings.
+            $KeyType, $ExpectedLength = Switch ($Matches[1])
+            {
+                '17' { 'ssh-mldsa-44', 1312 }
+                '18' { 'ssh-mldsa-65', 1952 }
+                '19' { 'ssh-mldsa-87', 2592 }
+            }
+            $PublicKey = $CertObject.GetPublicKey()
+            $Parameters = $CertObject.GetKeyAlgorithmParameters()
+            If ($PublicKey.Length -ne $ExpectedLength -or ($null -ne $Parameters -and $Parameters.Length))
+            {
+                Throw 'Invalid ML-DSA public key.'
+            }
+
+            $Header = [System.Text.Encoding]::ASCII.GetBytes($KeyType)
+            $Writer.Write([System.Net.IPAddress]::HostToNetworkOrder($Header.Length))
+            $Writer.Write($Header)
+            $Writer.Write([System.Net.IPAddress]::HostToNetworkOrder($PublicKey.Length))
+            $Writer.Write($PublicKey)
+        } `
         Else
         {
             Throw 'Certificate type not supported.'

@@ -9,7 +9,23 @@ struct ssh2_userkey;
 struct ssh_keyalg;
 struct strbuf;
 
+typedef struct cert_mldsa_params
+{
+	LPCSTR oid;
+	DWORD public_len, signature_len;
+	const struct ssh_keyalg *raw, *x509;
+} cert_mldsa_params;
+
 #ifdef PUTTY_CAC_SSH_TYPES_DEFINED
+struct cert_mldsa_key
+{
+	ssh_key sshk;
+	strbuf *public_key, *cert_body;
+};
+
+extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87;
+extern const ssh_keyalg ssh_x509v3_mldsa_44, ssh_x509v3_mldsa_65, ssh_x509v3_mldsa_87;
+
 struct x509_ssh_rsa_key
 {
 	struct RSAKey rsa;
@@ -62,6 +78,8 @@ EXTERN BOOL cert_context_matches_sha1(PCCERT_CONTEXT pCertContext,
 	LPCBYTE pbThumb);
 EXTERN BOOL cert_keyalg_is_rsa(const struct ssh_keyalg * vt);
 EXTERN BOOL cert_keyalg_is_ecdsa(const struct ssh_keyalg * vt);
+EXTERN const cert_mldsa_params *cert_mldsa_by_alg(const struct ssh_keyalg *alg);
+EXTERN const cert_mldsa_params *cert_mldsa_by_name(LPCSTR name);
 EXTERN BOOL cert_hash_alg(LPCSTR szAlgo, DWORD iHashRequest,
 	DWORD * piHashAlg, LPCWSTR * psHashAlgId);
 EXTERN BOOL cert_parse_x509_public_blob(LPCSTR szKeyAlg,
