@@ -1,12 +1,12 @@
-# Dockerfile for PKIX-SSH sshd with x509v3-ssh-rsa support
+# PKIX-SSH with OpenSSL ML-DSA support
 # Used by Test-PuTTYCAC.ps1 to test X.509v3 certificate authentication
 #
 # Build:  docker build -t pkixssh-test .
 # Run:    docker run -d -p 2222:2222 -v /path/to/authorized_keys:/authorized_keys:ro pkixssh-test
 
-FROM debian:bookworm-slim AS builder
+FROM debian:trixie-slim AS builder
 
-ARG PKIXSSH_VERSION=18.0.3
+ARG PKIXSSH_VERSION=20.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-RUN curl -fsSL "https://www.roumenpetrov.info/openssh/src/pkixssh-${PKIXSSH_VERSION}.tar.gz" \
+RUN curl -fsSL "https://roumenpetrov.info/secsh/src/pkixssh-${PKIXSSH_VERSION}.tar.gz" \
         -o pkixssh.tar.gz \
     && tar -xf pkixssh.tar.gz \
     && cd "pkixssh-${PKIXSSH_VERSION}" \
@@ -27,10 +27,10 @@ RUN curl -fsSL "https://www.roumenpetrov.info/openssh/src/pkixssh-${PKIXSSH_VERS
     && make install
 
 # --- Runtime stage ---
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libssl3 \
+        libssl3t64 \
         zlib1g \
     && rm -rf /var/lib/apt/lists/*
 

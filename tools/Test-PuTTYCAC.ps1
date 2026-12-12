@@ -301,6 +301,12 @@ function New-TestCertificate([string]$CaseName, [string]$Provider, [string]$KeyA
         $CertArgs.KeyAlgorithm = 'RSA'
         $CertArgs.KeyLength = $KeyLength
     }
+    elseif ($KeyAlgorithm -like 'ML-DSA:*') {
+        $CertArgs.Type = 'Custom'
+        $CertArgs.KeyAlgorithm = $KeyAlgorithm
+        $CertArgs.HashAlgorithm = 'NoHash'
+        $CertArgs.KeyExportPolicy = 'NonExportable'
+    }
     else {
         $CertArgs.KeyAlgorithm = $KeyAlgorithm
         $CertArgs.CurveExport = 'CurveName'
@@ -873,20 +879,20 @@ function Get-X509v3Rsa2048Sha256KeyLine([X509Certificate2]$Certificate) {
 
 # Create a RFC 6187 x509v3-ecdsa-sha2-nistp256 public key line from an X509Certificate2
 function Get-X509v3EcdsaSha2Nistp256KeyLine([X509Certificate2]$Certificate) {
-    return Get-X509v3EcdsaKeyLine -Certificate $Certificate -CurveAlg "x509v3-ecdsa-sha2-nistp256"
+    return Get-X509v3KeyLine -Certificate $Certificate -Algorithm "x509v3-ecdsa-sha2-nistp256"
 }
 
 # Create a RFC 6187 x509v3-ecdsa-sha2-nistp384 public key line from an X509Certificate2
 function Get-X509v3EcdsaSha2Nistp384KeyLine([X509Certificate2]$Certificate) {
-    return Get-X509v3EcdsaKeyLine -Certificate $Certificate -CurveAlg "x509v3-ecdsa-sha2-nistp384"
+    return Get-X509v3KeyLine -Certificate $Certificate -Algorithm "x509v3-ecdsa-sha2-nistp384"
 }
 
 # Create a RFC 6187 x509v3-ecdsa-sha2-nistp521 public key line from an X509Certificate2
 function Get-X509v3EcdsaSha2Nistp521KeyLine([X509Certificate2]$Certificate) {
-    return Get-X509v3EcdsaKeyLine -Certificate $Certificate -CurveAlg "x509v3-ecdsa-sha2-nistp521"
+    return Get-X509v3KeyLine -Certificate $Certificate -Algorithm "x509v3-ecdsa-sha2-nistp521"
 }
 
-function Get-X509v3EcdsaKeyLine([X509Certificate2]$Certificate, [string]$CurveAlg) {
+function Get-X509v3KeyLine([X509Certificate2]$Certificate, [string]$Algorithm) {
     $RawCert = $Certificate.RawData
     $Stream = [System.IO.MemoryStream]::new()
     $Writer = [System.IO.BinaryWriter]::new($Stream)
@@ -898,7 +904,7 @@ function Get-X509v3EcdsaKeyLine([X509Certificate2]$Certificate, [string]$CurveAl
         $Writer.Write($bytes)
     }
 
-    $AlgBytes = [System.Text.Encoding]::ASCII.GetBytes($CurveAlg)
+    $AlgBytes = [System.Text.Encoding]::ASCII.GetBytes($Algorithm)
     $WriteUInt32BE.Invoke($AlgBytes.Length)
     $Writer.Write($AlgBytes)
     $WriteUInt32BE.Invoke(1)
@@ -909,7 +915,7 @@ function Get-X509v3EcdsaKeyLine([X509Certificate2]$Certificate, [string]$CurveAl
 
     $Blob = $Stream.ToArray()
     $Base64 = [Convert]::ToBase64String($Blob)
-    return "$CurveAlg $Base64"
+    return "$Algorithm $Base64"
 }
 
 # Extract key identifier from OpenSSH public key line
@@ -1188,14 +1194,15 @@ function Invoke-PsftpTest(
     [string]$Name,
     [string]$CertId,
     [string[]]$HostKeys,
-    [int]$ServerPort = $Port
+    [int]$ServerPort = $Port,
+    [string[]]$KeyOptions = @()
 ) {
     $Batch = Join-Path $script:Paths.Run "psftp-$Name.txt"
     Set-Content -LiteralPath $Batch -Value @('pwd', 'quit') -Encoding ascii
 
     $ArgList = @('-batch', '-P', $ServerPort.ToString(), '-l', $UserName) +
     ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
-    @('-i', $CertId, '-b', $Batch, $HostName)
+    $KeyOptions + @('-i', $CertId, '-b', $Batch, $HostName)
 
     $Result = Invoke-Native -FilePath $script:Paths.Psftp -ArgumentList $ArgList
 
@@ -1209,7 +1216,8 @@ function Invoke-PscpTest(
     [string]$Name,
     [string]$CertId,
     [string[]]$HostKeys,
-    [int]$ServerPort = $Port
+    [int]$ServerPort = $Port,
+    [string[]]$KeyOptions = @()
 ) {
     if (-not (Test-Path -LiteralPath $script:Paths.Pscp -PathType Leaf)) {
         Add-Result -Name "PSCP-$Name" -Status 'Skip' -Detail 'pscp.exe not found; skipping PSCP test.'
@@ -1222,7 +1230,7 @@ function Invoke-PscpTest(
     $RemotePath = "$UserName@${HostName}:pscp-$Name.txt"
     $ArgList = @('-batch', '-P', $ServerPort.ToString(), '-l', $UserName) +
     ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
-    @('-i', $CertId, $LocalFile, $RemotePath)
+    $KeyOptions + @('-i', $CertId, $LocalFile, $RemotePath)
 
     Invoke-Native -FilePath $script:Paths.Pscp -ArgumentList $ArgList | Out-Null
 
@@ -1274,6 +1282,73 @@ function Invoke-PageantAgentTest(
     }
     finally {
         if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Test-MLDsaAuthentication([string[]]$HostKeys) {
+    try {
+        [Security.Cryptography.Oid]::FromOidValue('2.16.840.1.101.3.4.3.17',
+            [Security.Cryptography.OidGroup]::PublicKeyAlgorithm) | Out-Null
+    }
+    catch [Security.Cryptography.CryptographicException] {
+        Add-Result -Name 'ML-DSA' -Status 'Skip' -Detail 'Windows does not recognize ML-DSA certificate keys.'
+        return
+    }
+
+    # Use only the selected key format on the server to exclude fallback to another identity.
+    $CommonArgs = @('-batch', '-ssh', '-P', $Port.ToString(), '-l', $UserName) +
+        ($HostKeys | ForEach-Object { @('-hostkey', $_) })
+    foreach ($Set in 44, 65, 87) {
+        $Cert = New-TestCertificate -CaseName "ML-DSA-$Set" -Provider $CngProvider -KeyAlgorithm "ML-DSA:$Set" `
+            -EnhancedKeyUsage @($ClientAuthEku) -NotAfter (Get-Date).AddDays(1)
+        $Selector = "CAPI:$($Cert.Thumbprint)"
+        $RawLine = Get-OpenSshKeyLine $Cert
+        $CertLine = Get-X509v3KeyLine $Cert "x509v3-mldsa-$Set"
+        foreach ($Mode in 'Raw', 'X509', 'Fallback') {
+            # For fallback, Pageant must list the certificate while the server accepts only its raw key.
+            $Flag = $Mode -eq 'Raw' ? '-x509off' : '-x509'
+            $Line = $Mode -eq 'X509' ? $CertLine : $RawLine
+            $AgentBlob = ($Mode -eq 'Raw' ? $RawLine : $CertLine).Split(' ')[1]
+            $Algorithm = $Line.Split(' ')[0]
+            $Name = $Mode -eq 'Fallback' ? "$Algorithm-Fallback" : $Algorithm
+            Set-Content -LiteralPath $PkixAuthKeysPath -Value $Line -Encoding ascii
+            Invoke-Native -FilePath 'docker' -ArgumentList @(
+                'cp', $PkixAuthKeysPath, "${PkixContainerName}:/authorized_keys"
+            ) | Out-Null
+            Set-AcceptedAlgorithms -CustomAlgorithm $Algorithm
+            Wait-SshServer 'PKIX-SSH' $Port
+
+            $Direct = $CommonArgs + @($Flag, '-noagent', '-i', $Selector, $HostName, 'whoami')
+            $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $Direct
+            if ($Result.StdOut -ne $UserName) { throw "Direct $Name login failed." }
+            Add-Result -Name "PLINK-$Name" -Status 'Pass' -Detail 'Authenticated with a Windows ML-DSA key.'
+
+            $Transfer = @{ Name = $Name; CertId = $Selector; HostKeys = $HostKeys; KeyOptions = @($Flag, '-noagent') }
+            Invoke-PscpTest @Transfer
+            if (Test-Path -LiteralPath $script:Paths.Psftp -PathType Leaf) {
+                Invoke-PsftpTest @Transfer
+            }
+
+            # Check the actual agent blob before requesting an agent-only login.
+            try {
+                $Bridge = Start-Pageant -ClearSavedList -Arguments @($Flag, '-autoloadoff', '-savecertlistoff',
+                    '-certauthpromptingoff', $Selector)
+                $Deadline = (Get-Date).AddSeconds(10)
+                do {
+                    $Keys = @(Get-PageantRawKeys $Bridge.Agent | ForEach-Object { [Convert]::ToBase64String($_.Blob) })
+                    if ($Keys.Count -eq 1 -and $Keys[0] -ceq $AgentBlob) { break }
+                    Start-Sleep -Milliseconds 100
+                } while ((Get-Date) -lt $Deadline)
+                if ($Keys.Count -ne 1 -or $Keys[0] -cne $AgentBlob) {
+                    throw "Pageant did not list exactly the expected $Name key."
+                }
+                $AgentArgs = $CommonArgs + @($Flag, '-agent', $HostName, 'whoami')
+                $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $AgentArgs
+                if ($Result.StdOut -ne $UserName) { throw "Pageant $Name login failed." }
+                Add-Result -Name "PAGEANT-$Name" -Status 'Pass' -Detail 'Authenticated through Pageant.'
+            }
+            finally { Stop-Pageants }
+        }
     }
 }
 
@@ -2498,6 +2573,7 @@ function Test-CapiArgumentPassing([string]$CertId) {
         try {
             $ProcessInfo = [System.Diagnostics.ProcessStartInfo]::new()
             $ProcessInfo.FileName = $Exe.Path
+            $ProcessInfo.WindowStyle = [ProcessWindowStyle]::Hidden
             foreach ($Arg in $Exe.Args) {
                 [void]$ProcessInfo.ArgumentList.Add($Arg)
             }
@@ -2736,7 +2812,7 @@ try {
     Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
         'run', '-d',
         '--name', $PkixContainerName,
-        '-p', "$($Port):$Port",
+        '-p', "127.0.0.1:$($Port):$Port",
         $PkixImageName
     ) | Out-Null
 
@@ -2845,7 +2921,7 @@ try {
             Test-AsyncSshX509Interoperability -ChainCase $Matrix.ChainCase `
                 -UntrustedCase $X509UntrustedCase
 
-            # PKIX-SSH 18.x does not recognize id-kp-secureShellClient as a
+            # PKIX-SSH does not recognize id-kp-secureShellClient as a
             # client-auth EKU. Keep that certificate in the raw-key and Pageant
             # coverage above, but do not use it for PKIX X.509 interoperability.
             $X509RsaCases = @($Matrix.Positive | Where-Object {
@@ -2959,6 +3035,7 @@ try {
 
     Test-PageantProviderOrder -Case ($Matrix.Positive | Select-Object -First 1)
 
+    Test-MLDsaAuthentication -HostKeys $HostKeys
     Test-RegistryFlags
 }
 catch {
