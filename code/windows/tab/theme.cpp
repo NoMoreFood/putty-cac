@@ -145,44 +145,39 @@ static void Fill(HDC deviceContext, const RECT &rectangle, HBRUSH brush)
     if (brush) FillRect(deviceContext, &rectangle, brush);
 }
 
-static void PaintTabColors(HWND tabs, HDC deviceContext)
+LONG TabStripWidth(HWND tabs)
 {
-    if (!deviceContext || state.highContrast) return;
-    int saved = SaveDC(deviceContext);
-    if (!saved) return;
-    RECT client{};
-    GetClientRect(tabs, &client);
-    IntersectClipRect(deviceContext, client.left, client.top, client.right, client.bottom);
-    for (HWND child = GetWindow(tabs, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+    // Leave the overflow control's entire column clear, including the area above the arrows.
+    RECT bounds{};
+    HWND arrows = FindWindowExW(tabs, nullptr, UPDOWN_CLASSW, nullptr);
+    if (arrows && IsWindowVisible(arrows) && GetWindowRect(arrows, &bounds))
     {
-        if (!IsWindowVisible(child)) continue;
-        RECT rectangle{};
-        GetWindowRect(child, &rectangle);
-        MapWindowPoints(nullptr, tabs, reinterpret_cast<POINT *>(&rectangle), 2);
-        ExcludeClipRect(deviceContext, rectangle.left, rectangle.top, rectangle.right, rectangle.bottom);
+        MapWindowPoints(nullptr, tabs, reinterpret_cast<POINT *>(&bounds), 2);
+        return bounds.left;
     }
-    int inset = Scale(tabs, 3);
-    int selected = TabCtrl_GetCurSel(tabs);
-    for (int index = 0; index < TabCtrl_GetItemCount(tabs); ++index)
-    {
-        TCITEMW item{};
-        item.mask = TCIF_PARAM;
-        RECT rectangle{};
-        if (!TabCtrl_GetItem(tabs, index, &item) || !TabCtrl_GetItemRect(tabs, index, &rectangle)) continue;
-        COLORREF color = static_cast<COLORREF>(item.lParam);
-        if (color == CLR_INVALID && state.dark && index == selected) color = GetSysColor(COLOR_HIGHLIGHT);
-        if (color == CLR_INVALID) continue;
-        int height = Scale(tabs, index == selected ? 3 : 2);
-        RECT accent{rectangle.left + inset, rectangle.bottom - height - inset, rectangle.right - inset,
-            rectangle.bottom - inset};
-        COLORREF previous = SetDCBrushColor(deviceContext, color);
-        FillRect(deviceContext, &accent, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        SetDCBrushColor(deviceContext, previous);
-    }
-    RestoreDC(deviceContext, saved);
+    GetClientRect(tabs, &bounds);
+    return bounds.right;
 }
 
-static void PaintDarkTabs(HWND tabs, HDC deviceContext)
+static bool VisibleTabRect(HWND tabs, int index, LONG stripWidth, int padding, RECT &item)
+{
+    if (!TabCtrl_GetItemRect(tabs, index, &item) || item.right <= 0) return false;
+    item.right = std::min(item.right, stripWidth);
+    return item.right - item.left > 4 * padding;
+}
+
+int TabAtPoint(HWND tabs, POINT point)
+{
+    // Exclude clipped labels and the space above the arrows from tab gestures.
+    TCHITTESTINFO hit{point};
+    int index = TabCtrl_HitTest(tabs, &hit);
+    if (index < 0 || state.highContrast) return index;
+    RECT item{};
+    return VisibleTabRect(tabs, index, TabStripWidth(tabs), Scale(tabs, 8), item) && PtInRect(&item, point) ?
+        index : -1;
+}
+
+static void PaintTabs(HWND tabs, HDC deviceContext)
 {
     // Prepare the shared drawing state and locate the hot and selected tabs.
     RECT client{};
@@ -199,39 +194,54 @@ static void PaintDarkTabs(HWND tabs, HDC deviceContext)
     int selected = TabCtrl_GetCurSel(tabs);
     int count = TabCtrl_GetItemCount(tabs);
     int padding = Scale(tabs, 8);
+    LONG stripWidth = TabStripWidth(tabs);
+    int inset = Scale(tabs, 3);
+    HBRUSH borderBrush = state.dark ? state.borderBrush : GetSysColorBrush(COLOR_3DSHADOW);
 
     // Paint each tab surface, selection accent, border, and clipped label.
     for (int index = 0; index < count; ++index)
     {
         RECT item{};
-        if (!TabCtrl_GetItemRect(tabs, index, &item)) continue;
+        if (!VisibleTabRect(tabs, index, stripWidth, padding, item))
+        {
+            if (item.left >= stripWidth) break;
+            continue;
+        }
 
         HBRUSH brush = BackgroundBrush();
-        if (index == selected) brush = ControlBrush();
-        else if (index == hovered && state.hoverBrush) brush = state.hoverBrush;
+        if (index == selected) brush = state.dark ? ControlBrush() : SurfaceBrush();
+        else if (index == hovered) brush = state.dark ? state.hoverBrush : GetSysColorBrush(COLOR_3DHIGHLIGHT);
         Fill(deviceContext, item, brush);
         if (index == selected || index == hovered)
-            FrameRect(deviceContext, &item, state.borderBrush ? state.borderBrush : ControlBrush());
+            FrameRect(deviceContext, &item, borderBrush);
 
         wchar_t text[256]{};
         TCITEMW tabItem{};
-        tabItem.mask = TCIF_TEXT;
+        tabItem.mask = TCIF_TEXT | TCIF_PARAM;
         tabItem.pszText = text;
         tabItem.cchTextMax = static_cast<int>(std::size(text));
         TabCtrl_GetItem(tabs, index, &tabItem);
         RECT textRectangle = item;
         textRectangle.left += padding;
         textRectangle.right -= padding;
-        textRectangle.bottom -= Scale(tabs, 3);
+        textRectangle.bottom -= 2 * inset;
         DrawTextW(deviceContext, text, -1, &textRectangle,
             DT_CENTER | DT_END_ELLIPSIS | DT_HIDEPREFIX | DT_SINGLELINE | DT_VCENTER);
-    }
 
-    PaintTabColors(tabs, deviceContext);
+        // Reserve the same strip below the label in both themes, even for uncoloured tabs.
+        COLORREF color = static_cast<COLORREF>(tabItem.lParam);
+        if (color == CLR_INVALID && index == selected) color = GetSysColor(COLOR_HIGHLIGHT);
+        if (color == CLR_INVALID) continue;
+        int height = index == selected ? inset : Scale(tabs, 2);
+        RECT accent{item.left + inset, item.bottom - height - inset, item.right - inset, item.bottom - inset};
+        COLORREF previous = SetDCBrushColor(deviceContext, color);
+        FillRect(deviceContext, &accent, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetDCBrushColor(deviceContext, previous);
+    }
 
     // Finish the shared lower edge and restore the caller's drawing state.
     RECT border{client.left, client.bottom - 1, client.right, client.bottom};
-    Fill(deviceContext, border, state.controlBrush ? state.controlBrush : ControlBrush());
+    Fill(deviceContext, border, state.dark ? state.controlBrush : borderBrush);
     SetTextColor(deviceContext, previousTextColor);
     SetBkMode(deviceContext, previousBackgroundMode);
     if (previousFont) SelectObject(deviceContext, previousFont);
@@ -308,17 +318,13 @@ static LRESULT CALLBACK ControlSubclassProc(HWND window, UINT message, WPARAM wP
         return DefSubclassProc(window, message, wParam, lParam);
     }
 
-    if (subclassId == TabSubclassId && !IsDark() && (message == WM_PAINT || message == WM_PRINTCLIENT))
-    {
-        LRESULT result = DefSubclassProc(window, message, wParam, lParam);
-        HDC deviceContext = message == WM_PAINT ? GetDC(window) : reinterpret_cast<HDC>(wParam);
-        PaintTabColors(window, deviceContext);
-        if (message == WM_PAINT && deviceContext) ReleaseDC(window, deviceContext);
-        return result;
-    }
+    // Windows creates the overflow buttons only when the first row runs out of room.
+    if (subclassId == TabSubclassId && message == WM_PARENTNOTIFY && LOWORD(wParam) == WM_CREATE)
+        ApplyControl(reinterpret_cast<HWND>(lParam));
 
-    // Preserve native control behavior outside custom dark-mode painting.
-    if (!IsDark()) return DefSubclassProc(window, message, wParam, lParam);
+    // Leave high contrast and the light status bar to Windows.
+    if (state.highContrast || (subclassId == StatusSubclassId && !IsDark()))
+        return DefSubclassProc(window, message, wParam, lParam);
     if (message == WM_ERASEBKGND) return 1;
 
     // Repaint only the tabs whose hover state changed.
@@ -332,8 +338,7 @@ static LRESULT CALLBACK ControlSubclassProc(HWND window, UINT message, WPARAM wP
                 TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
                 TrackMouseEvent(&tracking);
             }
-            TCHITTESTINFO hitTest{{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}};
-            int hovered = TabCtrl_HitTest(window, &hitTest);
+            int hovered = TabAtPoint(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             DWORD_PTR nextState = static_cast<DWORD_PTR>(hovered + 2);
             if (nextState == hoverState) return DefSubclassProc(window, message, wParam, lParam);
 
@@ -353,7 +358,7 @@ static LRESULT CALLBACK ControlSubclassProc(HWND window, UINT message, WPARAM wP
     }
 
     // Paint tabs and status bars through both normal and print-client paths.
-    auto paintControl = subclassId == TabSubclassId ? PaintDarkTabs : PaintDarkStatus;
+    auto paintControl = subclassId == TabSubclassId ? PaintTabs : PaintDarkStatus;
     if (message == WM_PAINT)
     {
         PAINTSTRUCT paint{};

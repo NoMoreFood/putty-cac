@@ -97,7 +97,7 @@ class TerminalSearch
             Changed();
         }
         if (!dialog_ || !IsWindowVisible(dialog_)) return;
-        if (!terminal_) { Close(); return; }
+        if (!terminal_) { Close(false); return; }
 
         // Refresh after output changes; scrolling alone keeps the current search position.
         terminaltext::Reader reader(terminal_, {}, 40);
@@ -348,14 +348,17 @@ class TerminalSearch
         if (overlay_ && IsWindowVisible(overlay_)) ShowWindow(overlay_, SW_HIDE);
     }
 
-    void Close()
+    void Close(bool restoreFocus = true)
     {
         ++revision_;
         KillTimer(dialog_, QueryTimer);
         ShowWindow(dialog_, SW_HIDE);
         HideHighlight();
-        SetForegroundWindow(owner_);
-        SetFocus(owner_);
+        if (restoreFocus)
+        {
+            SetForegroundWindow(owner_);
+            SetFocus(owner_);
+        }
     }
 
     void Changed()

@@ -216,6 +216,13 @@ static ProcessWindows WindowsForProcess(DWORD processId)
     return result;
 }
 
+static bool CanUseTerminal(const Session *session)
+{
+    // A PuTTY prompt can run its own message loop while the terminal is still enabled.
+    return session && !session->closing && IsSessionTerminal(*session) && IsWindowEnabled(session->terminal) &&
+        !IsHungAppWindow(session->terminal) && !WindowsForProcess(session->processId).dialog;
+}
+
 static std::wstring QuoteArgument(const std::wstring &argument)
 {
     if (!argument.empty() && argument.find_first_of(L" \t\n\v\"") == std::wstring::npos) return argument;
@@ -249,7 +256,7 @@ static std::wstring QuoteArgument(const std::wstring &argument)
     return result;
 }
 
-static bool AppendTopMenu(HMENU parent, HMENU submenu, const wchar_t *label)
+static bool InsertTopMenu(HMENU parent, UINT position, HMENU submenu, const wchar_t *label)
 {
     MENUITEMINFOW item{sizeof(item)};
     item.fMask = MIIM_DATA | MIIM_FTYPE | MIIM_STRING | MIIM_SUBMENU;
@@ -258,7 +265,7 @@ static bool AppendTopMenu(HMENU parent, HMENU submenu, const wchar_t *label)
     item.dwItemData = reinterpret_cast<ULONG_PTR>(label);
     item.dwTypeData = const_cast<wchar_t *>(label);
     item.cch = static_cast<UINT>(wcslen(label));
-    return InsertMenuItemW(parent, GetMenuItemCount(parent), TRUE, &item) != FALSE;
+    return InsertMenuItemW(parent, position, TRUE, &item) != FALSE;
 }
 
 static std::wstring EscapeLabel(std::wstring label)
@@ -563,8 +570,7 @@ class App
         while (GetMessageW(&message, nullptr, 0, 0) > 0)
         {
             if (search_.Translate(message)) continue;
-            bool connectControl = message.hwnd == connectButton_ || message.hwnd == connectCombo_ ||
-                IsChild(connectCombo_, message.hwnd);
+            bool connectControl = IsConnectControl(message.hwnd);
             bool tabKey = message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
                 !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000);
             if (connectControl && (tabKey || message.message == WM_SYSCHAR) && IsDialogMessageW(frame_, &message))
@@ -701,9 +707,22 @@ class App
             if (LOWORD(lParam) == HTCLIENT && SetUrlCursor(reinterpret_cast<HWND>(wParam))) return TRUE;
             break;
         case WM_COMMAND:
+            // Menu tracking pumps timers. Never apply a pending command to a replacement tab.
+            if (!lParam && menuProcess_)
+            {
+                DWORD process = std::exchange(menuProcess_, 0);
+                Session *session = CurrentSession();
+                UINT command = LOWORD(wParam);
+                if (command != IDM_FILE_NEW && command != IDM_FILE_ARGUMENTS && command != IDM_FILE_EXIT &&
+                    command < IDM_SAVED_SESSION_FIRST && (!session || session->processId != process)) return 0;
+            }
             if (LOWORD(wParam) == IDC_CONNECT_BUTTON && HIWORD(wParam) == BN_CLICKED) ConnectFromBar();
-            else if (LOWORD(wParam) == IDC_CONNECT_SESSION && HIWORD(wParam) == CBN_EDITCHANGE)
-                AutoCompleteConnectBar();
+            else if (LOWORD(wParam) == IDC_CONNECT_SESSION &&
+                (HIWORD(wParam) == CBN_EDITCHANGE || HIWORD(wParam) == CBN_SELCHANGE))
+            {
+                missingSession_.clear();
+                if (HIWORD(wParam) == CBN_EDITCHANGE) AutoCompleteConnectBar();
+            }
             else if (LOWORD(wParam) == IDC_CONNECT_SESSION &&
                 (HIWORD(wParam) == CBN_SETFOCUS || HIWORD(wParam) == CBN_DROPDOWN))
                 RefreshSavedSessions();
@@ -718,10 +737,13 @@ class App
             break;
         case WM_NOTIFY: return HandleNotification(*reinterpret_cast<NMHDR *>(lParam));
         case WM_INITMENUPOPUP:
-            if (reinterpret_cast<HMENU>(wParam) == savedMenu_) RefreshSavedSessions();
-            else if (reinterpret_cast<HMENU>(wParam) == tabColorMenu_) BuildColorMenu(tabColorMenu_, false);
-            else if (reinterpret_cast<HMENU>(wParam) == groupMenu_) BuildGroupMenu(groupMenu_);
-            UpdateMenuState();
+            if (HMENU menu = reinterpret_cast<HMENU>(wParam);
+                menu == fileMenu_ || menu == sessionMenu_ || menu == viewMenu_)
+            {
+                Session *session = CurrentSession();
+                menuProcess_ = session && menu != viewMenu_ ? session->processId : 0;
+                BuildMenu(menu, session);
+            }
             return 0;
         case WM_CONTEXTMENU:
             if (reinterpret_cast<HWND>(wParam) == page_ ||
@@ -735,6 +757,7 @@ class App
             if (wParam == PollTimer)
             {
                 PollSessions();
+                if (fullscreen_) UpdateFullscreenExit();
                 Session *session = CurrentSession();
                 search_.Update(session && session->attached && IsSessionTerminal(*session) ?
                     session->terminal : nullptr);
@@ -772,7 +795,10 @@ class App
             }
             HandleCommand(static_cast<UINT>(wParam));
             return 0;
-        case WmActivateTab: ActivateSession(SessionIndex(static_cast<DWORD>(wParam))); return 0;
+        case WmActivateTab:
+            if (size_t index = SessionIndex(static_cast<DWORD>(wParam)); index < sessions_.size())
+                ActivateSession(index);
+            return 0;
         case WmMenuMnemonic:
             if (fullscreen_) ToggleFullscreen();
             return DefWindowProcW(frame_, WM_SYSCOMMAND, SC_KEYMENU, static_cast<LPARAM>(wParam));
@@ -798,65 +824,12 @@ class App
 
     bool CreateControls()
     {
-        // Build the menu hierarchy and its PuTTY-facing commands.
+        // The Session menu is present only while the host has tabs.
         menu_ = CreateMenu();
-        HMENU fileMenu = CreatePopupMenu();
-        savedMenu_ = CreatePopupMenu();
-        HMENU sessionMenu = CreatePopupMenu();
-        tabColorMenu_ = CreatePopupMenu();
-        groupMenu_ = CreatePopupMenu();
-        HMENU viewMenu = CreatePopupMenu();
-        if (!menu_ || !fileMenu || !savedMenu_ || !sessionMenu || !viewMenu || !tabColorMenu_ || !groupMenu_)
-            return false;
-        BuildColorMenu(tabColorMenu_, false);
-        BuildGroupMenu(groupMenu_);
-
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_NEW, L"&New Session...\tCtrl+Shift+T");
-        AppendMenuW(fileMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(savedMenu_), L"Open &Saved Session");
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_ARGUMENTS, L"Open with &Arguments...\tCtrl+Shift+N");
-        AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_DUPLICATE, L"&Duplicate Session\tCtrl+Shift+D");
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_CLOSE, L"&Close Tab\tCtrl+Shift+W");
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_CLOSE_OTHERS, L"Close &Other Tabs");
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_CLOSE_ALL, L"Close A&ll Tabs");
-        AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(fileMenu, MF_STRING, IDM_FILE_EXIT, L"E&xit");
-
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_LOG, L"&Event Log");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_RECONFIGURE, L"Chan&ge Settings...");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_RESTART, L"&Reconnect Session\tCtrl+Shift+R");
-        AppendMenuW(sessionMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_RENAME, L"Re&name Tab...");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_RESET_NAME, L"Reset Tab Na&me");
-        AppendMenuW(sessionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(tabColorMenu_), L"Ta&b Color");
-        AppendMenuW(sessionMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(groupMenu_), L"Tab Gro&up");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_LOCK, L"Loc&k Tab");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_MOVE_LEFT, L"Move Tab Le&ft\tCtrl+Shift+PgUp");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_MOVE_RIGHT, L"Move Tab R&ight\tCtrl+Shift+PgDn");
-        AppendMenuW(sessionMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_COPY, L"&Copy");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_PASTE, L"&Paste");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_COPY_ALL, L"C&opy All to Clipboard");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_FIND, L"&Find...\tCtrl+Shift+F");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_FIND_NEXT, L"Find Ne&xt\tCtrl+F3");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_FIND_PREVIOUS, L"Find Pre&vious\tCtrl+Shift+F3");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_CLEAR_SCROLLBACK, L"C&lear Scrollback");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_RESET, L"Rese&t Terminal");
-        AppendMenuW(sessionMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_HELP, L"PuTTY &Help");
-        AppendMenuW(sessionMenu, MF_STRING, IDM_SESSION_ABOUT, L"&About PuTTY");
-
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_NEXT, L"&Next Tab\tCtrl+Tab");
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_PREVIOUS, L"&Previous Tab\tCtrl+Shift+Tab");
-        AppendMenuW(viewMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_ALWAYS_ON_TOP, L"Always on &Top");
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_FULLSCREEN, L"&Full Screen\tF11");
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_STATUS_BAR, L"&Status Bar");
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_CONNECT_BAR, L"&Connect Bar\tAlt+R");
-        AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_CLICKABLE_URLS, L"&Make URLs Clickable");
-
-        if (!AppendTopMenu(menu_, fileMenu, L"&File") || !AppendTopMenu(menu_, sessionMenu, L"&Session") ||
-            !AppendTopMenu(menu_, viewMenu, L"&View"))
+        fileMenu_ = CreatePopupMenu();
+        viewMenu_ = CreatePopupMenu();
+        if (!menu_ || !fileMenu_ || !viewMenu_ ||
+            !InsertTopMenu(menu_, 0, fileMenu_, L"&File") || !InsertTopMenu(menu_, 1, viewMenu_, L"&View"))
             return false;
         SetMenu(frame_, menu_);
 
@@ -870,8 +843,8 @@ class App
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_CONNECT_SESSION)), instance_, nullptr);
         connectButton_ = CreateWindowExW(0, L"BUTTON", L"&Connect", connectStyle | WS_TABSTOP | BS_PUSHBUTTON, 0, 0,
             0, 0, frame_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_CONNECT_BUTTON)), instance_, nullptr);
-        tabs_ = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TOOLTIPS, 0, 0, 0,
-            0, frame_, nullptr, instance_, nullptr);
+        tabs_ = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS |
+            TCS_TOOLTIPS | TCS_FIXEDWIDTH, 0, 0, 0, 0, frame_, nullptr, instance_, nullptr);
         page_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0,
             0, frame_, nullptr, instance_, nullptr);
         scrollbar_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_CLIPSIBLINGS | SBS_VERT, 0, 0, 0, 0, frame_,
@@ -914,7 +887,11 @@ class App
         if (command >= IDM_SAVED_SESSION_FIRST && command <= IDM_SAVED_SESSION_LAST)
         {
             size_t index = command - IDM_SAVED_SESSION_FIRST;
-            if (index < savedSessions_.size()) Launch(L"-load " + QuoteArgument(savedSessions_[index]));
+            if (index >= savedMenuNames_.size() || exiting_) return;
+            const auto &name = savedMenuNames_[index];
+            if (RefreshSavedSessions() && FindSavedSession(name)) Launch(L"-load " + QuoteArgument(name));
+            else MessageBoxW(frame_, L"Unable to open this saved session. Check the session name and try again.",
+                WindowTitle, MB_OK | MB_ICONWARNING);
             return;
         }
 
@@ -973,7 +950,7 @@ class App
         case IDM_SESSION_FIND:
         case IDM_SESSION_FIND_NEXT:
         case IDM_SESSION_FIND_PREVIOUS:
-            if (Session *session = CurrentSession(); session && session->attached && IsSessionTerminal(*session))
+            if (Session *session = CurrentSession(); session && session->attached && CanUseTerminal(session))
                 search_.Open(instance_, frame_, session->terminal,
                     command == IDM_SESSION_FIND_NEXT ? 1 : command == IDM_SESSION_FIND_PREVIOUS ? -1 : 0);
             break;
@@ -1006,7 +983,11 @@ class App
             break;
         }
         case IDM_SESSION_LOCK:
-            if (Session *session = CurrentSession()) session->locked = !session->locked;
+            if (Session *session = CurrentSession())
+            {
+                session->locked = !session->locked;
+                UpdateTab(CurrentIndex());
+            }
             UpdateStatus();
             break;
         case IDM_SESSION_MOVE_LEFT: MoveCurrentSession(-1); break;
@@ -1040,7 +1021,8 @@ class App
             break;
         case IDM_VIEW_CONNECT_BAR:
             connectBarVisible_ = !connectBarVisible_;
-            ShowConnectBar(connectBarVisible_);
+            ShowConnectBar(connectBarVisible_ && !fullscreen_);
+            Layout();
             WriteBooleanSetting(ConnectBarVisibleSetting, connectBarVisible_);
             break;
         case IDM_VIEW_CLICKABLE_URLS:
@@ -1061,7 +1043,6 @@ class App
             PostMessageW(frame_, WmUpdateUrlCursor, 0, 0);
             break;
         }
-        UpdateMenuState();
     }
 
     LRESULT HandleNotification(const NMHDR &notification)
@@ -1097,55 +1078,40 @@ class App
         {
             POINT point{};
             GetCursorPos(&point);
-            ShowTabContextMenu(point.x, point.y);
+            ShowTabContextMenu(point.x, point.y, true);
             return 1;
         }
         return 0;
     }
 
-    void ShowTabContextMenu(int x, int y)
+    void ShowTabContextMenu(int x, int y, bool onStrip = false)
     {
         // Position keyboard menus predictably or activate the tab beneath a pointer invocation.
+        int tab = TabCtrl_GetCurSel(tabs_);
         if (x == -1 && y == -1)
         {
             RECT rectangle{};
-            GetWindowRect(tabs_, &rectangle);
-            x = rectangle.left + 24;
-            y = rectangle.top + 24;
+            if (tab >= 0) TabCtrl_GetItemRect(tabs_, tab, &rectangle);
+            POINT point{rectangle.left, rectangle.bottom};
+            ClientToScreen(tabs_, &point);
+            x = point.x;
+            y = point.y;
         }
-        else
+        else if (onStrip)
         {
             POINT point{x, y};
             ScreenToClient(tabs_, &point);
-            TCHITTESTINFO hit{point};
-            int tab = TabCtrl_HitTest(tabs_, &hit);
+            tab = theme::TabAtPoint(tabs_, point);
             if (tab >= 0) ActivateSession(static_cast<size_t>(tab), false);
         }
 
         // Build a transient menu whose availability reflects the selected session.
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, IDM_FILE_NEW, L"New Session");
-        AppendMenuW(menu, MF_STRING, IDM_FILE_DUPLICATE, L"Duplicate Session");
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_RESTART, L"Reconnect Session");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_RENAME, L"Rename Tab...");
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_RESET_NAME, L"Reset Tab Name");
-        HMENU colorMenu = CreatePopupMenu();
-        HMENU groupMenu = CreatePopupMenu();
-        BuildColorMenu(colorMenu, false);
-        BuildGroupMenu(groupMenu);
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu), L"Tab Color");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(groupMenu), L"Tab Group");
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_LOCK, L"Lock Tab");
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_MOVE_LEFT, L"Move Tab Left");
-        AppendMenuW(menu, MF_STRING, IDM_SESSION_MOVE_RIGHT, L"Move Tab Right");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_FILE_CLOSE, L"Close Tab");
-        AppendMenuW(menu, MF_STRING, IDM_FILE_CLOSE_OTHERS, L"Close Other Tabs");
-        Session *session = CurrentSession();
+        Session *session = tab >= 0 ? CurrentSession() : nullptr;
+        BuildMenu(menu, session);
         DWORD targetProcess = session ? session->processId : 0;
-        UpdateMenuState(menu);
-        UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, frame_, nullptr);
+        UINT command = GetMenuItemCount(menu) > 0 ?
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, frame_, nullptr) : 0;
         DestroyMenu(menu);
         if (command && command != IDM_FILE_NEW)
         {
@@ -1163,26 +1129,26 @@ class App
         // Track pointer gestures for native tab selection, drag ordering, and middle-click closure.
         if (message == WM_LBUTTONDOWN)
         {
-            LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+            // Selecting a partial tab can scroll a different item under the pointer.
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            TCHITTESTINFO hit{point};
-            int tab = TabCtrl_HitTest(window, &hit);
-            draggedProcess_ = tab >= 0 ? sessions_[tab].processId : 0;
+            int tab = theme::TabAtPoint(window, point);
+            clickedProcess_ = tab >= 0 ? sessions_[tab].processId : 0;
+            if (!clickedProcess_) return 0;
+            LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+            draggedProcess_ = clickedProcess_;
             dragOrigin_ = point;
             draggingTab_ = false;
             return result;
         }
         if (message == WM_LBUTTONDBLCLK)
         {
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            TCHITTESTINFO hit{point};
-            int tab = TabCtrl_HitTest(window, &hit);
-            if (tab >= 0)
+            size_t index = SessionIndex(clickedProcess_);
+            if (!clickedProcess_) Launch({});
+            else if (index < sessions_.size())
             {
-                ActivateSession(static_cast<size_t>(tab), false);
+                ActivateSession(index, false);
                 RenameCurrentSession();
             }
-            else Launch({});
             return 0;
         }
         if (message == WM_MOUSEMOVE && draggedProcess_ && (wParam & MK_LBUTTON))
@@ -1200,8 +1166,7 @@ class App
                 SetCapture(window);
             }
 
-            TCHITTESTINFO hit{point};
-            int target = TabCtrl_HitTest(window, &hit);
+            int target = theme::TabAtPoint(window, point);
             size_t from = SessionIndex(draggedProcess_);
             if (from >= sessions_.size())
             {
@@ -1223,13 +1188,23 @@ class App
         {
             draggedProcess_ = 0;
             draggingTab_ = false;
+            middleProcess_ = 0;
         }
-        else if (message == WM_MBUTTONUP)
+        else if (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP)
         {
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            TCHITTESTINFO hit{point};
-            int tab = TabCtrl_HitTest(window, &hit);
-            if (tab >= 0) RequestClose(static_cast<size_t>(tab));
+            // Only close the session that received both ends of the middle click.
+            int tab = theme::TabAtPoint(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            DWORD process = tab >= 0 ? sessions_[tab].processId : 0;
+            if (message == WM_MBUTTONDOWN)
+            {
+                middleProcess_ = process;
+                if (process) SetCapture(window);
+            }
+            else if (DWORD pressed = std::exchange(middleProcess_, 0))
+            {
+                if (GetCapture() == window) ReleaseCapture();
+                if (pressed == process) RequestClose(static_cast<size_t>(tab));
+            }
             return 0;
         }
         return DefSubclassProc(window, message, wParam, lParam);
@@ -1242,8 +1217,7 @@ class App
         {
             if (lParam & (1LL << 30)) return 0;
             ComboBox_ShowDropdown(connectCombo_, FALSE);
-            PostMessageW(frame_, WM_COMMAND, MAKEWPARAM(IDC_CONNECT_BUTTON, BN_CLICKED),
-                reinterpret_cast<LPARAM>(connectButton_));
+            ConnectFromBar();
             return 0;
         }
         if (message == WM_KEYDOWN && wParam == VK_ESCAPE)
@@ -1281,6 +1255,29 @@ class App
         autocompletingConnectBar_ = false;
     }
 
+    const std::wstring *FindSavedSession(const std::wstring &value) const
+    {
+        for (const auto &name : savedSessions_)
+            if (_wcsicmp(name.c_str(), value.c_str()) == 0) return &name;
+        return nullptr;
+    }
+
+    const std::wstring *ResolveSavedSession(std::wstring &value) const
+    {
+        // Prefer literal profile names before trimming pasted input for a second lookup.
+        if (const auto *saved = FindSavedSession(value)) return saved;
+        size_t first = value.find_first_not_of(L" \t\r\n");
+        if (first == std::wstring::npos)
+        {
+            value.clear();
+            return nullptr;
+        }
+        size_t end = value.find_last_not_of(L" \t\r\n") + 1;
+        if (!first && end == value.size()) return nullptr;
+        value = value.substr(first, end - first);
+        return FindSavedSession(value);
+    }
+
     void ConnectFromBar()
     {
         if (exiting_) return;
@@ -1293,36 +1290,39 @@ class App
             return;
         }
         std::wstring value = WindowText(connectCombo_);
-        auto saved = std::ranges::find_if(savedSessions_, [&value](const std::wstring &candidate)
-            { return _wcsicmp(candidate.c_str(), value.c_str()) == 0; });
-        std::wstring arguments;
-        if (saved != savedSessions_.end()) arguments = L"-load " + QuoteArgument(*saved);
-        else
+        const std::wstring *saved = ResolveSavedSession(value);
+        if (value.empty())
         {
-            size_t first = value.find_first_not_of(L" \t\r\n");
-            if (first == std::wstring::npos)
-            {
-                MessageBeep(MB_ICONINFORMATION);
-                return;
-            }
-            value.erase(0, first);
-            value.erase(value.find_last_not_of(L" \t\r\n") + 1);
-            arguments = value.starts_with(L'-') ? value : QuoteArgument(value);
+            MessageBeep(MB_ICONINFORMATION);
+            return;
         }
-        SetWindowTextW(connectCombo_, L"");
+        if (!missingSession_.empty())
+        {
+            MessageBoxW(frame_, L"This saved session is no longer available. Select another session or edit the host.",
+                WindowTitle, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::wstring arguments = saved ? L"-load " + QuoteArgument(*saved) :
+            value.starts_with(L'-') ? value : QuoteArgument(value);
         ComboBox_ShowDropdown(connectCombo_, FALSE);
-        Launch(arguments);
+        if (Launch(arguments)) SetWindowTextW(connectCombo_, L"");
+    }
+
+    bool IsConnectControl(HWND window) const
+    {
+        return window == connectButton_ || window == connectCombo_ || IsChild(connectCombo_, window);
     }
 
     void ShowConnectBar(bool visible)
     {
-        // Show or hide the complete connect-bar row and preserve terminal focus when hiding it.
-        HWND focus = GetFocus();
+        // Close the popup and release the edit before hiding the row, even without a terminal.
+        if (!visible)
+        {
+            ComboBox_ShowDropdown(connectCombo_, FALSE);
+            if (IsConnectControl(GetFocus())) SetFocus(frame_);
+        }
         for (HWND control : {connectLabel_, connectCombo_, connectButton_})
-            ShowWindow(control, visible && !fullscreen_ ? SW_SHOW : SW_HIDE);
-        Layout();
-        if (!visible && (focus == connectCombo_ || IsChild(connectCombo_, focus) || focus == connectButton_))
-            FocusCurrentSession();
+            ShowWindow(control, visible ? SW_SHOW : SW_HIDE);
     }
 
     void FocusConnectBar()
@@ -1334,6 +1334,7 @@ class App
         {
             connectBarVisible_ = true;
             ShowConnectBar(true);
+            Layout();
             WriteBooleanSetting(ConnectBarVisibleSetting, true);
         }
         SetForegroundWindow(frame_);
@@ -1358,28 +1359,25 @@ class App
             ActivateSession(index);
             return;
         }
+        if (name.find_first_not_of(L" \t\r\n") == std::wstring::npos) name.clear();
         sessions_[index].customTitle = name;
         SetSessionTitle(index, name.empty() ? sessions_[index].detectedTitle : name);
-        UpdateMenuState();
         ActivateSession(index);
     }
 
     void BuildColorMenu(HMENU menu, bool groupColor)
     {
-        while (GetMenuItemCount(menu) > 0) DeleteMenu(menu, 0, MF_BYPOSITION);
         Session *session = CurrentSession();
-        bool enabled = session && (!groupColor || session->group);
-        UINT flags = MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED);
         UINT first = groupColor ? IDM_GROUP_COLOR_FIRST : IDM_TAB_COLOR_FIRST;
-        COLORREF color = !enabled ? CLR_INVALID : groupColor ? session->group->color : session->color;
+        COLORREF color = groupColor ? session->group->color : session->color;
         const wchar_t *defaultName = groupColor ? L"&None" :
-            session && session->group ? L"&Default (Group Color)" : L"&Default";
-        AppendMenuW(menu, flags, first, defaultName);
+            session->group ? L"&Default (Group Color)" : L"&Default";
+        AppendMenuW(menu, MF_STRING, first, defaultName);
         UINT selected = first;
         for (size_t index = 0; index < std::size(TabColors); ++index)
         {
             UINT command = first + static_cast<UINT>(index) + 1;
-            AppendMenuW(menu, flags, command, TabColors[index].name);
+            AppendMenuW(menu, MF_STRING, command, TabColors[index].name);
             SetMenuColor(menu, command, TabColors[index].color);
             if (color == TabColors[index].color) selected = command;
         }
@@ -1388,26 +1386,25 @@ class App
 
     void BuildGroupMenu(HMENU menu)
     {
-        while (GetMenuItemCount(menu) > 0) DeleteMenu(menu, 0, MF_BYPOSITION);
-        Session *session = CurrentSession();
-        auto group = session ? session->group : nullptr;
-        UINT flags = MF_STRING | (session ? MF_ENABLED : MF_GRAYED);
-        UINT groupFlags = MF_STRING | (group ? MF_ENABLED : MF_GRAYED);
-        AppendMenuW(menu, flags | (group ? 0 : MF_CHECKED), IDM_GROUP_NONE, L"No &Group");
-        AppendMenuW(menu, flags, IDM_GROUP_NEW, L"&New Group...");
-        AppendMenuW(menu, groupFlags, IDM_GROUP_RENAME, L"&Rename Group...");
-        HMENU colorMenu = CreatePopupMenu();
-        BuildColorMenu(colorMenu, true);
-        AppendMenuW(menu, MF_POPUP | (group ? MF_ENABLED : MF_GRAYED),
-            reinterpret_cast<UINT_PTR>(colorMenu), L"Group &Color");
-        AppendMenuW(menu, groupFlags, IDM_GROUP_GATHER, L"Gather &Tabs");
-        AppendMenuW(menu, groupFlags, IDM_GROUP_REMOVE, L"&Ungroup All Tabs");
+        auto group = CurrentSession()->group;
+        if (group) AppendMenuW(menu, MF_STRING, IDM_GROUP_NONE, L"No &Group");
+        AppendMenuW(menu, MF_STRING, IDM_GROUP_NEW, L"&New Group...");
+        if (group)
+        {
+            AppendMenuW(menu, MF_STRING, IDM_GROUP_RENAME, L"&Rename Group...");
+            HMENU colorMenu = CreatePopupMenu();
+            BuildColorMenu(colorMenu, true);
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(colorMenu), L"Group &Color");
+            if (std::ranges::count(sessions_, group, &Session::group) > 1)
+                AppendMenuW(menu, MF_STRING, IDM_GROUP_GATHER, L"Gather &Tabs");
+            AppendMenuW(menu, MF_STRING, IDM_GROUP_REMOVE, L"&Ungroup This Group");
+        }
         if (groups_.empty()) return;
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         for (size_t index = 0; index < groups_.size(); ++index)
         {
             std::wstring label = EscapeLabel(groups_[index]->name);
-            AppendMenuW(menu, flags | (groups_[index] == group ? MF_CHECKED : 0),
+            AppendMenuW(menu, MF_STRING | (groups_[index] == group ? MF_CHECKED : 0),
                 IDM_GROUP_FIRST + index, label.c_str());
             SetMenuColor(menu, IDM_GROUP_FIRST + static_cast<UINT>(index), groups_[index]->color);
         }
@@ -1531,19 +1528,18 @@ class App
         LayoutChildren();
         SetSessionTitle(selected, sessions_[selected].title);
         UpdateStatus();
-        UpdateMenuState();
     }
 
-    void Launch(const std::wstring &arguments)
+    bool Launch(const std::wstring &arguments)
     {
         // Resolve and quote the sibling PuTTY executable with caller-supplied arguments.
-        if (exiting_) return;
+        if (exiting_) return false;
         DWORD attributes = GetFileAttributesW(puttyPath_.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
         {
             std::wstring message = L"PuTTYTab could not find its sibling executable:\n\n" + puttyPath_;
             MessageBoxW(frame_, message.c_str(), WindowTitle, MB_OK | MB_ICONERROR);
-            return;
+            return false;
         }
         std::wstring commandLine = QuoteArgument(puttyPath_);
         if (!arguments.empty()) commandLine += L" " + arguments;
@@ -1560,7 +1556,7 @@ class App
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr, &startup, &processInfo))
         {
             MessageBoxW(frame_, ErrorText(L"Starting putty.exe").c_str(), WindowTitle, MB_OK | MB_ICONERROR);
-            return;
+            return false;
         }
 
         UniqueHandle process(processInfo.hProcess);
@@ -1577,10 +1573,13 @@ class App
         {
             MessageBoxW(frame_, ErrorText(L"Starting putty.exe").c_str(), WindowTitle, MB_OK | MB_ICONERROR);
             TerminateProcess(processInfo.hProcess, ERROR_PROCESS_ABORTED);
-            return;
+            return false;
         }
 
+        // Hand off focus now so a later attachment can respect a return to the Connect Bar.
+        if (IsConnectControl(GetFocus())) SetFocus(tabs_);
         AddSession(processInfo.dwProcessId, std::move(process));
+        return true;
     }
 
     void AddSession(DWORD processId, UniqueHandle process)
@@ -1596,6 +1595,12 @@ class App
         int index = TabCtrl_InsertItem(tabs_, static_cast<int>(sessions_.size()), &item);
         if (index < 0) return;
         sessions_.push_back(std::move(session));
+        if (!sessionMenu_)
+        {
+            sessionMenu_ = CreatePopupMenu();
+            InsertTopMenu(menu_, 1, sessionMenu_, L"&Session");
+            DrawMenuBar(frame_);
+        }
         Layout();
         ActivateSession(sessions_.size() - 1);
         UpdateStatus();
@@ -1717,8 +1722,9 @@ class App
         HWND foreground = GetForegroundWindow();
         DWORD foregroundProcess = 0;
         if (foreground) GetWindowThreadProcessId(foreground, &foregroundProcess);
-        bool restoreFocus = foreground && (foreground == frame_ || IsChild(frame_, foreground) ||
-            foregroundProcess == session.processId);
+        bool restoreFocus = foreground && !IsConnectControl(GetFocus()) &&
+            (foreground == frame_ || IsChild(frame_, foreground) || foregroundProcess == session.processId);
+
         // Hide the native frame before reparenting can expose it.
         ShowWindow(session.terminal, SW_HIDE);
 
@@ -1942,10 +1948,10 @@ class App
                 static_cast<int>(text.cx) + buttonPadding);
             int buttonHeight = std::max(MulDiv(26, dpi, USER_DEFAULT_SCREEN_DPI),
                 static_cast<int>(text.cy) + MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI));
-            move(fullscreenExit_, std::max(gap, width - buttonWidth - gap), gap, buttonWidth, buttonHeight, true);
+            move(fullscreenExit_, std::max(0L, page.right - buttonWidth - gap), 0,
+                buttonWidth, buttonHeight, true);
             bool terminalPrepositioned = prepositionTerminal(page);
             commit();
-            ShowWindow(fullscreenExit_, SW_SHOW);
             LayoutChildren(terminalPrepositioned ? false : refreshFrame);
             return;
         }
@@ -1995,6 +2001,7 @@ class App
         moveScrollbar(display, HWND_TOP);
         bool terminalPrepositioned = prepositionTerminal(display);
         commit();
+        if (!targetSize) EnsureActiveTabVisible();
         LayoutStatusParts(width);
         LayoutChildren(terminalPrepositioned ? false : refreshFrame);
     }
@@ -2010,6 +2017,17 @@ class App
         if (!deviceContext) return;
         FillRect(deviceContext, &separator, theme::BackgroundBrush());
         ReleaseDC(frame_, deviceContext);
+    }
+
+    void EnsureActiveTabVisible()
+    {
+        // Let the native tab control scroll the selection into view after a resize.
+        int selected = TabCtrl_GetCurSel(tabs_);
+        RECT item{};
+        if (selected < 0 || !TabCtrl_GetItemRect(tabs_, selected, &item) ||
+            (item.left >= 0 && item.right <= theme::TabStripWidth(tabs_))) return;
+        TabCtrl_SetCurSel(tabs_, -1);
+        TabCtrl_SetCurSel(tabs_, selected);
     }
 
     void UpdateTabMetrics()
@@ -2028,13 +2046,14 @@ class App
         SendMessageW(connectCombo_, CB_SETITEMHEIGHT, 0, itemHeight);
         SendMessageW(connectCombo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), itemHeight);
         SendMessageW(status_, SB_SETMINHEIGHT, itemHeight, 0);
-        int horizontalPadding = MulDiv(12, dpi, USER_DEFAULT_SCREEN_DPI);
-        int verticalPadding = MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI);
+
+        // Bound title growth independently of the active session and scale for larger message fonts.
+        tabWidth_ = std::clamp(textHeight * 12, MulDiv(200, dpi, USER_DEFAULT_SCREEN_DPI),
+            MulDiv(320, dpi, USER_DEFAULT_SCREEN_DPI));
         int tabHeight = std::max(MulDiv(32, dpi, USER_DEFAULT_SCREEN_DPI),
             textHeight + MulDiv(14, dpi, USER_DEFAULT_SCREEN_DPI));
-        SendMessageW(tabs_, TCM_SETPADDING, 0, MAKELPARAM(horizontalPadding, verticalPadding));
-        SendMessageW(tabs_, TCM_SETITEMSIZE, 0, MAKELPARAM(0, tabHeight));
-        TabCtrl_SetMinTabWidth(tabs_, MulDiv(200, dpi, USER_DEFAULT_SCREEN_DPI));
+        TabCtrl_SetItemSize(tabs_, tabWidth_, tabHeight);
+        for (size_t index = 0; index < sessions_.size(); ++index) UpdateTab(index);
 
         if (swatchDpi_ == dpi) return;
         swatchDpi_ = dpi;
@@ -2225,8 +2244,27 @@ class App
     void UpdateTab(size_t index)
     {
         const Session &session = sessions_[index];
-        std::wstring label = EscapeLabel(
-            session.group ? L"[" + session.group->name + L"] " + session.title : session.title);
+        // Keep the lock in the accessible name and reserve room for the session beside long group names.
+        std::wstring label = session.locked ? L"[Locked] " : L"";
+        if (session.group)
+        {
+            const std::wstring &group = session.group->name;
+            HDC context = GetDC(tabs_);
+            if (context)
+            {
+                HGDIOBJ old = SelectObject(context, controlFont_.get());
+                int fit = 0;
+                SIZE size{};
+                int width = tabWidth_ / (session.locked ? 4 : 3);
+                GetTextExtentExPointW(context, group.data(), static_cast<int>(group.size()),
+                    width, &fit, nullptr, &size);
+                if (old) SelectObject(context, old);
+                ReleaseDC(tabs_, context);
+                if (fit && IS_HIGH_SURROGATE(group[fit - 1])) --fit;
+                label += L"[" + group.substr(0, fit) + (static_cast<size_t>(fit) < group.size() ? L"\u2026] " : L"] ");
+            }
+        }
+        label = EscapeLabel(label + session.title);
         TCITEMW item{};
         item.mask = TCIF_TEXT | TCIF_PARAM;
         item.pszText = label.data();
@@ -2257,13 +2295,18 @@ class App
     {
         // Remove completed tab state and select the nearest surviving session.
         if (index >= sessions_.size()) return;
-        bool restoreFocus = HostForeground();
+        HWND focus = GetFocus();
+        bool restoreFocus = HostForeground() && !IsConnectControl(focus) && !search_.Owns(focus);
         bool wasCurrent = index == CurrentIndex();
         TabCtrl_DeleteItem(tabs_, static_cast<int>(index));
         sessions_.erase(sessions_.begin() + static_cast<ptrdiff_t>(index));
         Layout();
         if (sessions_.empty())
         {
+            search_.Update(nullptr);
+            DeleteMenu(menu_, 1, MF_BYPOSITION);
+            sessionMenu_ = nullptr;
+            DrawMenuBar(frame_);
             SetWindowTextW(frame_, WindowTitle);
             UpdateStatus();
             return;
@@ -2356,8 +2399,29 @@ class App
     void ForwardToPutty(WPARAM command)
     {
         Session *session = CurrentSession();
-        if (!session || !IsSessionTerminal(*session)) return;
+        if (!CanUseTerminal(session)) return;
         PostMessageW(session->terminal, WM_SYSCOMMAND, command, 0);
+    }
+
+    void UpdateFullscreenExit()
+    {
+        // Reveal the button at the top edge without resizing the terminal or covering its scrollbar.
+        RECT frame{}, button{};
+        POINT point{};
+        bool visible = IsWindowVisible(fullscreenExit_);
+        int edge = MulDiv(3, GetDpiForWindow(frame_), USER_DEFAULT_SCREEN_DPI);
+        if (HostForeground() && GetCursorPos(&point) && GetWindowRect(frame_, &frame) && PtInRect(&frame, point))
+        {
+            if (point.y < frame.top + edge)
+            {
+                if (!visible && !suppressFullscreenExit_ && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+                    ShowWindow(fullscreenExit_, SW_SHOWNA);
+                return;
+            }
+            if (GetWindowRect(fullscreenExit_, &button) && PtInRect(&button, point)) return;
+        }
+        if (visible) ShowWindow(fullscreenExit_, SW_HIDE);
+        suppressFullscreenExit_ = false;
     }
 
     void ToggleFullscreen()
@@ -2372,8 +2436,9 @@ class App
             GetMonitorInfoW(MonitorFromWindow(frame_, MONITOR_DEFAULTTONEAREST), &monitor);
 
             fullscreen_ = true;
+            suppressFullscreenExit_ = false;
             SetMenu(frame_, nullptr);
-            for (HWND control : {connectLabel_, connectCombo_, connectButton_}) ShowWindow(control, SW_HIDE);
+            ShowConnectBar(false);
             ShowWindow(tabs_, SW_HIDE);
             ShowWindow(status_, SW_HIDE);
             SetWindowLongPtrW(frame_, GWL_STYLE, normalFrameStyle_ & ~WS_OVERLAPPEDWINDOW);
@@ -2386,8 +2451,7 @@ class App
             fullscreen_ = false;
             SetWindowLongPtrW(frame_, GWL_STYLE, normalFrameStyle_);
             SetMenu(frame_, menu_);
-            for (HWND control : {connectLabel_, connectCombo_, connectButton_})
-                ShowWindow(control, connectBarVisible_ ? SW_SHOW : SW_HIDE);
+            ShowConnectBar(connectBarVisible_);
             ShowWindow(tabs_, SW_SHOW);
             ShowWindow(status_, statusVisible_ ? SW_SHOW : SW_HIDE);
             SetWindowPlacement(frame_, &normalPlacement_);
@@ -2426,84 +2490,191 @@ class App
         {
             return _wcsicmp(left.c_str(), right.c_str()) < 0;
         });
-        if (sessions == savedSessions_ && GetMenuItemCount(savedMenu_) > 0) return true;
-        savedSessions_ = std::move(sessions);
+        if (sessions == savedSessions_) return true;
+
+        // Remember a removed profile while the edit box still contains its name.
         std::wstring text = WindowText(connectCombo_);
+        if (missingSession_.empty())
+        {
+            std::wstring value = text;
+            if (const auto *saved = ResolveSavedSession(value)) missingSession_ = *saved;
+        }
+        savedSessions_ = std::move(sessions);
+        if (!missingSession_.empty() && FindSavedSession(missingSession_)) missingSession_.clear();
+
         DWORD start = 0, end = 0;
         SendMessageW(connectEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
         ComboBox_ResetContent(connectCombo_);
-        while (GetMenuItemCount(savedMenu_) > 0) DeleteMenu(savedMenu_, 0, MF_BYPOSITION);
-
-        // Keep all sessions available in the Connect Bar even if the menu command range is full.
-        constexpr size_t maximum = IDM_SAVED_SESSION_LAST - IDM_SAVED_SESSION_FIRST + 1;
-        for (size_t index = 0; index < savedSessions_.size(); ++index)
-        {
-            ComboBox_AddString(connectCombo_, savedSessions_[index].c_str());
-            if (index >= maximum) continue;
-            std::wstring label = EscapeLabel(savedSessions_[index]);
-            AppendMenuW(savedMenu_, MF_STRING, IDM_SAVED_SESSION_FIRST + index, label.c_str());
-        }
-        if (savedSessions_.empty()) AppendMenuW(savedMenu_, MF_STRING | MF_GRAYED, 0, L"(No saved sessions)");
-        if (savedSessions_.size() > maximum)
-            AppendMenuW(savedMenu_, MF_STRING | MF_GRAYED, 0, L"(Additional sessions omitted)");
+        for (const auto &name : savedSessions_) ComboBox_AddString(connectCombo_, name.c_str());
         SetWindowTextW(connectCombo_, text.c_str());
         SendMessageW(connectEdit_, EM_SETSEL, start, end);
         return true;
     }
 
-    void UpdateMenuState(HMENU menu = nullptr)
+    void BuildMenu(HMENU menu, Session *session)
     {
-        // Enable and check menu items from the current session and view state.
-        if (!menu) menu = menu_;
-        if (!menu) return;
-        Session *session = CurrentSession();
-        UINT hasSession = session ? MF_ENABLED : MF_GRAYED;
-        UINT hasTerminal = session && IsSessionTerminal(*session) ? MF_ENABLED : MF_GRAYED;
-        UINT hasUnlockedSession = session && !session->locked ? MF_ENABLED : MF_GRAYED;
-        const UINT terminalCommands[] = {
-            IDM_SESSION_LOG,   IDM_SESSION_RECONFIGURE, IDM_SESSION_COPY, IDM_SESSION_PASTE, IDM_SESSION_COPY_ALL,
-            IDM_SESSION_CLEAR_SCROLLBACK, IDM_SESSION_RESET, IDM_SESSION_HELP, IDM_SESSION_ABOUT};
-        for (UINT command : terminalCommands) EnableMenuItem(menu, command, MF_BYCOMMAND | hasTerminal);
-        for (UINT command : {IDM_SESSION_FIND, IDM_SESSION_FIND_NEXT, IDM_SESSION_FIND_PREVIOUS})
-            EnableMenuItem(menu, command, MF_BYCOMMAND |
-                (session && session->attached && hasTerminal == MF_ENABLED ? MF_ENABLED : MF_GRAYED));
+        // Build each popup on demand and share command availability between the menu bar and tab menu.
+        for (int index = GetMenuItemCount(menu) - 1; index >= 0; --index)
+            DeleteMenu(menu, index, MF_BYPOSITION);
+        auto action = [menu](UINT command, const wchar_t *label, bool checked = false)
+        {
+            AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : 0), command, label);
+        };
+        auto separator = [menu]()
+        {
+            if (GetMenuItemCount(menu)) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        };
 
-        EnableMenuItem(menu, IDM_FILE_DUPLICATE, MF_BYCOMMAND | hasTerminal);
-        EnableMenuItem(menu, IDM_SESSION_RESTART,
-            MF_BYCOMMAND | (session && IsDisconnectedTerminal(*session) ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_FILE_CLOSE, MF_BYCOMMAND | hasUnlockedSession);
-        bool hasUnlocked = std::ranges::any_of(sessions_, [](const Session &candidate) { return !candidate.locked; });
-        bool hasUnlockedOther = std::ranges::any_of(sessions_, [session](const Session &candidate)
-            { return &candidate != session && !candidate.locked; });
-        EnableMenuItem(menu, IDM_FILE_CLOSE_OTHERS, MF_BYCOMMAND | (hasUnlockedOther ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_FILE_CLOSE_ALL, MF_BYCOMMAND | (hasUnlocked ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_SESSION_RENAME, MF_BYCOMMAND | hasSession);
-        EnableMenuItem(menu, IDM_SESSION_RESET_NAME,
-            MF_BYCOMMAND | (session && !session->customTitle.empty() ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_SESSION_LOCK, MF_BYCOMMAND | hasSession);
-        size_t current = CurrentIndex();
-        EnableMenuItem(menu, IDM_SESSION_MOVE_LEFT, MF_BYCOMMAND | (current > 0 ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_SESSION_MOVE_RIGHT,
-            MF_BYCOMMAND | (current + 1 < sessions_.size() ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_VIEW_NEXT, MF_BYCOMMAND | (sessions_.size() > 1 ? MF_ENABLED : MF_GRAYED));
-        EnableMenuItem(menu, IDM_VIEW_PREVIOUS, MF_BYCOMMAND | (sessions_.size() > 1 ? MF_ENABLED : MF_GRAYED));
-        CheckMenuItem(menu, IDM_SESSION_LOCK, MF_BYCOMMAND | (session && session->locked ? MF_CHECKED : MF_UNCHECKED));
-        CheckMenuItem(menu, IDM_VIEW_CLICKABLE_URLS, MF_BYCOMMAND | (mouseHook_ ? MF_CHECKED : MF_UNCHECKED));
-        CheckMenuItem(menu, IDM_VIEW_ALWAYS_ON_TOP, MF_BYCOMMAND | (alwaysOnTop_ ? MF_CHECKED : MF_UNCHECKED));
-        CheckMenuItem(menu, IDM_VIEW_FULLSCREEN, MF_BYCOMMAND | (fullscreen_ ? MF_CHECKED : MF_UNCHECKED));
-        CheckMenuItem(menu, IDM_VIEW_STATUS_BAR, MF_BYCOMMAND | (statusVisible_ ? MF_CHECKED : MF_UNCHECKED));
-        CheckMenuItem(menu, IDM_VIEW_CONNECT_BAR, MF_BYCOMMAND | (connectBarVisible_ ? MF_CHECKED : MF_UNCHECKED));
+        if (menu == viewMenu_)
+        {
+            if (sessions_.size() > 1)
+            {
+                action(IDM_VIEW_NEXT, L"&Next Tab\tCtrl+Tab");
+                action(IDM_VIEW_PREVIOUS, L"&Previous Tab\tCtrl+Shift+Tab");
+                separator();
+            }
+            action(IDM_VIEW_ALWAYS_ON_TOP, L"Always on &Top", alwaysOnTop_);
+            action(IDM_VIEW_FULLSCREEN, L"&Full Screen\tF11", fullscreen_);
+            action(IDM_VIEW_STATUS_BAR, L"&Status Bar", statusVisible_);
+            action(IDM_VIEW_CONNECT_BAR, L"&Connect Bar\tAlt+R", connectBarVisible_);
+            action(IDM_VIEW_CLICKABLE_URLS, L"&Make URLs Clickable", mouseHook_ != nullptr);
+            return;
+        }
+
+        bool context = menu != fileMenu_ && menu != sessionMenu_;
+        bool terminal = CanUseTerminal(session);
+        if ((menu == fileMenu_ || context) && !exiting_)
+        {
+            action(IDM_FILE_NEW, context ? L"New &Session...\tCtrl+Shift+T" : L"&New Session...\tCtrl+Shift+T");
+            if (!context)
+            {
+                // Keep command IDs bound to the names shown, even if the Connect Bar refreshes.
+                savedMenuNames_.clear();
+                if (RefreshSavedSessions() && !savedSessions_.empty())
+                {
+                    HMENU saved = CreatePopupMenu();
+                    constexpr size_t maximum = IDM_SAVED_SESSION_LAST - IDM_SAVED_SESSION_FIRST + 1;
+                    size_t count = std::min(savedSessions_.size(), maximum);
+                    savedMenuNames_.assign(savedSessions_.begin(), savedSessions_.begin() + count);
+                    for (size_t index = 0; index < count; ++index)
+                    {
+                        std::wstring label = EscapeLabel(savedMenuNames_[index]);
+                        AppendMenuW(saved, MF_STRING, IDM_SAVED_SESSION_FIRST + index, label.c_str());
+                    }
+                    if (savedSessions_.size() > maximum)
+                        AppendMenuW(saved, MF_STRING | MF_GRAYED, 0, L"(Additional sessions omitted)");
+                    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(saved), L"Open &Saved Session");
+                }
+                action(IDM_FILE_ARGUMENTS, L"Open with &Arguments...\tCtrl+Shift+N");
+            }
+            if (terminal) action(IDM_FILE_DUPLICATE, L"&Duplicate Session\tCtrl+Shift+D");
+        }
+
+        if (session && (menu == sessionMenu_ || context))
+        {
+            if (terminal && !context)
+            {
+                action(IDM_SESSION_LOG, L"&Event Log");
+                action(IDM_SESSION_RECONFIGURE, L"Chan&ge Settings...");
+            }
+            if (terminal && IsDisconnectedTerminal(*session))
+                action(IDM_SESSION_RESTART, L"&Reconnect Session\tCtrl+Shift+R");
+
+            // Tab actions are available while PuTTY is still starting.
+            separator();
+            action(IDM_SESSION_RENAME, L"Re&name Tab...");
+            if (!session->customTitle.empty()) action(IDM_SESSION_RESET_NAME, L"Reset Tab Na&me");
+            HMENU colors = CreatePopupMenu();
+            BuildColorMenu(colors, false);
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(colors), L"Ta&b Color");
+            HMENU groups = CreatePopupMenu();
+            BuildGroupMenu(groups);
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(groups), L"Tab Gro&up");
+            action(IDM_SESSION_LOCK, L"Loc&k Tab", session->locked);
+            size_t index = CurrentIndex();
+            if (index > 0) action(IDM_SESSION_MOVE_LEFT, L"Move Tab &Left\tCtrl+Shift+PgUp");
+            if (index + 1 < sessions_.size()) action(IDM_SESSION_MOVE_RIGHT, L"Move Tab R&ight\tCtrl+Shift+PgDn");
+        }
+
+        if (menu == sessionMenu_ && terminal)
+        {
+            separator();
+            action(IDM_SESSION_COPY, L"&Copy");
+            action(IDM_SESSION_PASTE, L"&Paste");
+            action(IDM_SESSION_COPY_ALL, L"C&opy All to Clipboard");
+            if (session->attached)
+            {
+                action(IDM_SESSION_FIND, L"&Find...\tCtrl+Shift+F");
+                action(IDM_SESSION_FIND_NEXT, L"Find Ne&xt\tCtrl+F3");
+                action(IDM_SESSION_FIND_PREVIOUS, L"Find Pre&vious\tCtrl+Shift+F3");
+            }
+            action(IDM_SESSION_CLEAR_SCROLLBACK, L"Clear &Scrollback");
+            action(IDM_SESSION_RESET, L"Rese&t Terminal");
+            separator();
+            action(IDM_SESSION_HELP, L"PuTTY &Help");
+            action(IDM_SESSION_ABOUT, L"&About PuTTY");
+        }
+
+        if ((menu == fileMenu_ || context) && session)
+        {
+            bool current = !session->locked && !session->closing;
+            bool others = std::ranges::any_of(sessions_, [session](const Session &candidate)
+            {
+                return &candidate != session && !candidate.locked && !candidate.closing;
+            });
+            if (current || others) separator();
+            if (current) action(IDM_FILE_CLOSE, L"&Close Tab\tCtrl+Shift+W");
+            if (others) action(IDM_FILE_CLOSE_OTHERS, L"Close &Other Tabs");
+            if (!context && sessions_.size() > 1 && (current || others))
+                action(IDM_FILE_CLOSE_ALL, L"Close A&ll Tabs");
+        }
+        if (menu == fileMenu_)
+        {
+            separator();
+            action(IDM_FILE_EXIT, L"E&xit");
+        }
     }
 
     void LayoutStatusParts(int width)
     {
         UINT dpi = GetDpiForWindow(status_);
         int padding = MulDiv(20, dpi, USER_DEFAULT_SCREEN_DPI);
-        int countWidth = std::min(width / 3, std::max(MulDiv(120, dpi, USER_DEFAULT_SCREEN_DPI),
-            static_cast<int>(MeasureControlText(status_, statusText_[0]).cx) + padding));
-        int stateWidth = MeasureControlText(status_, statusText_[1]).cx + padding;
-        int parts[] = {countWidth, std::min(width, std::max(countWidth + stateWidth, width / 2)), -1};
-        SendMessageW(status_, SB_SETPARTS, static_cast<WPARAM>(std::size(parts)), reinterpret_cast<LPARAM>(parts));
+        int countWidth = MeasureControlText(status_, statusText_[0]).cx + padding;
+
+        // Keep the session state readable and show its group only when the entire name fits.
+        int grip = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+        std::wstring state = statusText_[1] + statusText_[2];
+        int stateWidth = MeasureControlText(status_, state).cx + padding;
+        if (!statusText_[2].empty() && countWidth + stateWidth + grip > width)
+        {
+            state = statusText_[1];
+            stateWidth = MeasureControlText(status_, state).cx + padding;
+        }
+
+        // Give the session state the entire bar when large text leaves no room for the count.
+        if (countWidth + stateWidth + grip > width)
+        {
+            int edge = -1;
+            SendMessageW(status_, SB_SETPARTS, 1, reinterpret_cast<LPARAM>(&edge));
+            SendMessageW(status_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(state.c_str()));
+            return;
+        }
+        countWidth = std::clamp(MulDiv(120, dpi, USER_DEFAULT_SCREEN_DPI), countWidth, width - stateWidth - grip);
+        int stateRight = std::max(countWidth + stateWidth, width / 2);
+
+        // Display only complete shortcuts, leaving space at the right for the sizing grip.
+        int available = width - stateRight - padding - grip;
+        std::wstring hints;
+        for (const wchar_t *hint : {L"Alt+R: connect", L"   Ctrl+Shift+T: new", L"   F11: full screen"})
+        {
+            if (MeasureControlText(status_, hints + hint).cx > available) break;
+            hints += hint;
+        }
+        int parts[] = {countWidth, hints.empty() ? -1 : stateRight, -1};
+        SendMessageW(status_, SB_SETPARTS, hints.empty() ? 2 : 3, reinterpret_cast<LPARAM>(parts));
+        SendMessageW(status_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(statusText_[0].c_str()));
+        SendMessageW(status_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(state.c_str()));
+        if (!hints.empty()) SendMessageW(status_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(hints.c_str()));
     }
 
     void UpdateStatus(std::span<const ProcessWindows> detected = {})
@@ -2522,35 +2693,25 @@ class App
                 state = L"Close confirmation open";
             else if (session->closing) state = L"Closing...";
             else if (windows.dialog) state = L"PuTTY dialog open";
-            else if (session->attachFailed) state = L"Running in a separate window";
+            else if (session->attachFailed) state = L"Separate PuTTY window";
             else if (!session->terminal) state = L"Waiting for PuTTY...";
             else if (IsHungAppWindow(session->terminal)) state = L"PuTTY is not responding";
             else if (IsDisconnectedTerminal(*session)) state = L"Session inactive";
             else state = L"PuTTY terminal active";
-            if (session->group) state += L" | Group: " + session->group->name;
-            if (session->locked) state += L" | Tab locked";
+            if (session->locked) state = L"Tab locked | " + state;
         }
         if (sessionListError_) state = L"Unable to refresh saved sessions";
         if (exiting_) state = L"Waiting for sessions to close...";
 
-        std::array text{std::move(count), std::move(state),
-            std::wstring(L"Alt+R: connect   Ctrl+Shift+T: new   F11: full screen")};
-        bool changed = false;
-        for (size_t part = 0; part < text.size(); ++part)
-        {
-            if (text[part] == statusText_[part]) continue;
-            if (SendMessageW(status_, SB_SETTEXTW, part, reinterpret_cast<LPARAM>(text[part].c_str())))
-            {
-                statusText_[part] = std::move(text[part]);
-                changed = true;
-            }
-        }
-        if (changed)
-        {
-            RECT client{};
-            GetClientRect(status_, &client);
-            LayoutStatusParts(client.right);
-        }
+        std::wstring group;
+        if (session && session->group && !sessionListError_ && !exiting_)
+            group = L" | Group: " + session->group->name;
+        std::array text{std::move(count), std::move(state), std::move(group)};
+        if (text == statusText_) return;
+        statusText_ = std::move(text);
+        RECT client{};
+        GetClientRect(status_, &client);
+        LayoutStatusParts(client.right);
     }
 
     size_t CurrentIndex() const
@@ -2707,6 +2868,11 @@ class App
         if (state != KeyState::Idle) return state == KeyState::Consumed ? 1 : pass();
         state = KeyState::Passed;
         if (!HostForeground()) return pass();
+        if (fullscreen_ && IsWindowVisible(fullscreenExit_))
+        {
+            suppressFullscreenExit_ = true;
+            ShowWindowAsync(fullscreenExit_, SW_HIDE);
+        }
 
         // Map scoped modifier chords to host commands without leaking consumed keys into PuTTY.
         bool control = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -2748,8 +2914,6 @@ class App
         else if ((!control && !shift && !alt && key.vkCode == VK_F11) ||
             (!control && !shift && alt && key.vkCode == VK_RETURN))
             command = IDM_VIEW_FULLSCREEN;
-        else if (fullscreen_ && !findFocused && !control && !shift && !alt && key.vkCode == VK_ESCAPE)
-            command = IDM_VIEW_FULLSCREEN;
         if (control && !shift && !alt && key.vkCode >= '1' && key.vkCode <= '9' &&
             static_cast<size_t>(key.vkCode - '1') < sessions_.size())
         {
@@ -2762,13 +2926,11 @@ class App
 
         // Deliver target-sensitive commands to the session that owned the shortcut.
         state = KeyState::Consumed;
-        Session *target = CurrentSession();
-        LPARAM targetProcess = command == IDM_FILE_DUPLICATE || command == IDM_FILE_CLOSE ||
+        bool targeted = command == IDM_FILE_DUPLICATE || command == IDM_FILE_CLOSE ||
             command == IDM_SESSION_RESTART || command == IDM_SESSION_MOVE_LEFT || command == IDM_SESSION_MOVE_RIGHT ||
-            command == IDM_SESSION_FIND || command == IDM_SESSION_FIND_NEXT || command == IDM_SESSION_FIND_PREVIOUS
-            ? static_cast<LPARAM>(target ? target->processId : 0)
-            : 0;
-        PostMessageW(frame_, WmShortcut, command, targetProcess);
+            command == IDM_SESSION_FIND || command == IDM_SESSION_FIND_NEXT || command == IDM_SESSION_FIND_PREVIOUS;
+        Session *target = targeted ? CurrentSession() : nullptr;
+        if (!targeted || target) PostMessageW(frame_, WmShortcut, command, target ? target->processId : 0);
         return 1;
     }
 
@@ -2786,9 +2948,10 @@ class App
     HWND trackingTerminal_ = nullptr;
     HWND fullscreenExit_ = nullptr;
     HMENU menu_ = nullptr;
-    HMENU savedMenu_ = nullptr;
-    HMENU tabColorMenu_ = nullptr;
-    HMENU groupMenu_ = nullptr;
+    HMENU fileMenu_ = nullptr;
+    HMENU sessionMenu_ = nullptr;
+    HMENU viewMenu_ = nullptr;
+    DWORD menuProcess_ = 0;
     HHOOK keyboardHook_ = nullptr;
     HHOOK mouseHook_ = nullptr;
     UniqueHandle job_;
@@ -2796,9 +2959,12 @@ class App
     TerminalSearch search_;
     std::array<UniqueGdiObject, std::size(TabColors)> colorSwatches_;
     UINT swatchDpi_ = 0;
+    int tabWidth_ = 0;
     std::vector<Session> sessions_;
     std::vector<std::shared_ptr<TabGroup>> groups_;
     std::vector<std::wstring> savedSessions_;
+    std::vector<std::wstring> savedMenuNames_;
+    std::wstring missingSession_;
     std::wstring puttyPath_;
     std::wstring tooltipText_;
     std::array<std::wstring, 3> statusText_;
@@ -2807,12 +2973,13 @@ class App
     POINT dragOrigin_{};
     POINT urlClickPoint_{};
     LONG_PTR normalFrameStyle_ = 0;
-    DWORD draggedProcess_ = 0;
+    DWORD clickedProcess_ = 0, draggedProcess_ = 0, middleProcess_ = 0;
     DWORD lastUrlProcess_ = 0, lastUrlDown_ = 0;
     std::wstring pressedUrl_;
     std::deque<UrlClick> urlClicks_;
     bool alwaysOnTop_ = false;
     bool fullscreen_ = false;
+    bool suppressFullscreenExit_ = false;
     bool statusVisible_ = true;
     bool connectBarVisible_ = true;
     bool sessionListError_ = false;
