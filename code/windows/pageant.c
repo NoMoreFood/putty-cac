@@ -502,6 +502,34 @@ static void keylist_update_callback(
 
 /* Column start positions for the list box, in pixels (not dialog units). */
 static int colpos_bits, colpos_hash, colpos_comment;
+#ifdef PUTTY_CAC
+static bool keylist_x509;
+
+/* PuTTY and the command-line clients share Pageant's X.509 preference.
+ * A format change leaves the keys in the same order. */
+static void keylist_sync_x509(void)
+{
+    if (!keylist || keylist_x509 == !!cert_auth_x509_enabled(CERT_QUERY))
+        return;
+
+    HWND list = GetDlgItem(keylist, IDC_KEYLIST_LISTBOX);
+    int top = SendMessage(list, LB_GETTOPINDEX, 0, 0);
+    int caret = SendMessage(list, LB_GETCARETINDEX, 0, 0);
+    int anchor = SendMessage(list, LB_GETANCHORINDEX, 0, 0);
+    int count = SendMessage(list, LB_GETSELCOUNT, 0, 0);
+    int *selected = count > 0 ? snewn(count, int) : NULL;
+    if (selected)
+        count = SendMessage(list, LB_GETSELITEMS, count, (LPARAM)selected);
+
+    keylist_update();
+    for (int i = 0; i < count; i++)
+        SendMessage(list, LB_SETSEL, TRUE, selected[i]);
+    sfree(selected);
+    SendMessage(list, LB_SETANCHORINDEX, anchor, 0);
+    SendMessage(list, LB_SETCARETINDEX, caret, FALSE);
+    SendMessage(list, LB_SETTOPINDEX, top, 0);
+}
+#endif
 
 /*
  * Update the visible key list.
@@ -539,6 +567,11 @@ void keylist_update(void)
         ctx->bitswidth = ctx->hashwidth = 0;
         ctx->hdc = GetDC(keylist);
         SelectObject(ctx->hdc, (HFONT)SendMessage(keylist, WM_GETFONT, 0, 0));
+#ifdef PUTTY_CAC
+        keylist_x509 = cert_auth_x509_enabled(CERT_QUERY);
+        EnableWindow(GetDlgItem(keylist, IDC_KEYLIST_CLIP_KEY),
+                     pageant_count_ssh2_keys() > 0);
+#endif
         int status = pageant_enum_keys(keylist_update_callback, ctx, &errmsg);
 
         SIZE sz;
@@ -704,18 +737,31 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
         keylist_update();
 #ifdef PUTTY_CAC
         SendMessage(GetDlgItem(hwnd, IDC_KEYLIST_LISTBOX), LB_SETHORIZONTALEXTENT, 1200, 0);
+        /* Command-line clients can change the format without taking focus. */
+        SetTimer(hwnd, 1, 1000, NULL);
 #endif // PUTTY_CAC
         return 0;
       }
 #ifdef PUTTY_CAC
-	case WM_VKEYTOITEM:
-	{
-		/* if ctrl-c is pressed then press the copy button */
-		if (GetKeyState(VK_CONTROL) >= 0) return -1;
-		if (LOWORD(wParam) == 'C') SendMessage(hwnd, WM_COMMAND, IDC_KEYLIST_CLIP_KEY, (LPARAM) NULL);
-        if (LOWORD(wParam) == 'T') SendMessage(hwnd, WM_COMMAND, IDC_KEYLIST_CLIP_THUMB, (LPARAM) NULL);
-		return -2;
-	}
+      case WM_TIMER:
+        keylist_sync_x509();
+        return TRUE;
+      case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        return FALSE;
+      case WM_CHARTOITEM:
+        /* The owner-drawn list has no strings to search. Returning zero
+         * would select the first key after a copy shortcut. */
+        return -1;
+      case WM_VKEYTOITEM:
+        if (GetKeyState(VK_CONTROL) >= 0) return -1;
+        if (LOWORD(wParam) == 'C')
+            SendMessage(hwnd, WM_COMMAND, IDC_KEYLIST_CLIP_KEY, 0);
+        else if (LOWORD(wParam) == 'T')
+            SendMessage(hwnd, WM_COMMAND, IDC_KEYLIST_CLIP_THUMB, 0);
+        else
+            return -1;
+        return -2;
 #endif // PUTTY_CAC
       case WM_MEASUREITEM: {
         assert(wParam == IDC_KEYLIST_LISTBOX);
@@ -856,6 +902,7 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
         case IDC_KEYLIST_CLIP_THUMB: /* copy thumbprint to clipboard */
 		{
             BOOL clipkey = LOWORD(wParam) == IDC_KEYLIST_CLIP_KEY;
+			keylist_sync_x509();
 			bool include_subject = GetKeyState(VK_SHIFT) >= 0;
 			int numSelected = SendDlgItemMessage(hwnd, IDC_KEYLIST_LISTBOX, LB_GETSELCOUNT, 0, 0);
 			if (numSelected == 0) return 0;
@@ -1612,8 +1659,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 	  case IDM_X509AUTH: {
 		  BOOL bEnabled = cert_auth_x509_enabled(cert_auth_x509_enabled(CERT_QUERY) ? CERT_UNSET : CERT_SET);
 		  CheckMenuItem(systray_menu, IDM_X509AUTH, bEnabled ? MF_CHECKED : MF_UNCHECKED);
-		  if (keylist != NULL)
-			  keylist_update();
+		  keylist_sync_x509();
 	  } break;
 	  case IDM_CERTAUTH: {
 		  DWORD iItem = CheckMenuItem(systray_menu, IDM_CERTAUTH, MF_CHECKED);
