@@ -44,7 +44,7 @@ char *buildinfo(const char *newline)
      * cases, two different compiler versions have the same _MSC_VER
      * value, and have to be distinguished by _MSC_FULL_VER.
      */
-#elif _MSC_VER >= 1950
+#elif defined(PUTTY_CAC) && _MSC_VER >= 1950
     put_fmt(buf, " 2026");
 #elif _MSC_VER == 1933
     put_fmt(buf, " 2022 (17.3)");

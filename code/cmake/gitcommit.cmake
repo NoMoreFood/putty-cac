@@ -1,6 +1,9 @@
 # Pure cmake script to write out cmake_commit.c and cmake_version.but
 
-set(DEFAULT_COMMIT "See https://github.com/NoMoreFood/putty-cac")
+set(DEFAULT_COMMIT "a3cce3a48d4ab12e0fccb32998b9042d4f7c3ff1")
+if(PUTTY_CAC)
+  set(DEFAULT_COMMIT "See https://github.com/NoMoreFood/putty-cac")
+endif()
 set(commit "${DEFAULT_COMMIT}")
 
 set(TOPLEVEL_SOURCE_DIR ${CMAKE_SOURCE_DIR})

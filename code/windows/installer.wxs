@@ -38,7 +38,6 @@
   <?define Path_Component_GUID = "A0CFC986-489D-452B-8A8F-F9DBEF6916F4" ?>
   <?define ProgramMenuDir_GUID = "3B2B7A2B-25F1-4EC4-987F-75BFD038632E" ?>
   <?define Desktop_Shortcut_Component_GUID = "0A715416-EA6E-4A1C-8670-838307083EE5" ?>
-  <?define PuTTYtab_Component_GUID = "A7E2C8F1-0D34-4B71-9C5E-623D940FA8B6" ?>
 <?elseif $(var.RealPlatform) = x86 ?>
   <?define ProductNameSuffix = "" ?>
   <?define UpgradeCode_GUID = "DCE70C63-8808-4646-B16B-A677BD298385" ?>
@@ -56,7 +55,6 @@
   <?define Path_Component_GUID = "D1F68AAA-D20D-4047-828F-D0AC443FAF64" ?>
   <?define ProgramMenuDir_GUID = "C12C3BB3-EC24-4883-8349-4AC8017C9E6A" ?>
   <?define Desktop_Shortcut_Component_GUID = "D039E3D1-CE42-488D-96CC-90E1DE3796F8" ?>
-  <?define PuTTYtab_Component_GUID = "4B806E0A-5DCC-4B4B-BC4B-22642759491A" ?>
 <?elseif $(var.RealPlatform) = Arm ?>
   <?define ProductNameSuffix = " (32-bit Arm)" ?>
   <?define UpgradeCode_GUID = "B8E49D4D-7C56-400D-85B4-DF953C227207" ?>
@@ -74,7 +72,6 @@
   <?define Path_Component_GUID = "425860FA-B31E-440E-99AD-C2CCFC195092" ?>
   <?define ProgramMenuDir_GUID = "0F2F67F1-FB69-4D0F-8A7F-A6BA2CD79F00" ?>
   <?define Desktop_Shortcut_Component_GUID = "63CA2A72-4B56-4207-9E2B-1FC4E3C883AE" ?>
-  <?define PuTTYtab_Component_GUID = "917CEF9B-2E7A-446A-A295-F31064C022CB" ?>
 <?elseif $(var.RealPlatform) = Arm64 ?>
   <?define ProductNameSuffix = " (64-bit Arm)" ?>
   <?define UpgradeCode_GUID = "2125AD39-A960-4377-AD41-99E50D842AE5" ?>
@@ -92,7 +89,6 @@
   <?define Path_Component_GUID = "12E0B4AA-C8AF-4917-AFB5-DD8143A1A784" ?>
   <?define ProgramMenuDir_GUID = "A9C3DFD6-682F-4B9F-B6AE-B2FFA8050CB5" ?>
   <?define Desktop_Shortcut_Component_GUID = "8999BBE1-F99E-4301-B7A6-480C19DE13B9" ?>
-  <?define PuTTYtab_Component_GUID = "D87DA695-0C65-4704-9FFB-3FAD234D66F0" ?>
 <?endif ?>
 
 <?ifndef HelpFilePath ?>
@@ -104,12 +100,16 @@
 <?ifdef PUTTY_CAC ?>
   <?if $(var.RealPlatform) = x64 ?>
     <?define PuTTYimp_Component_GUID = "31CBFD4E-6ADE-418A-AFFC-A7A137BFC240" ?>
+    <?define PuTTYtab_Component_GUID = "A7E2C8F1-0D34-4B71-9C5E-623D940FA8B6" ?>
   <?elseif $(var.RealPlatform) = x86 ?>
     <?define PuTTYimp_Component_GUID = "F6BFDB1B-6B1E-49F2-8E50-267B867160C7" ?>
+    <?define PuTTYtab_Component_GUID = "4B806E0A-5DCC-4B4B-BC4B-22642759491A" ?>
   <?elseif $(var.RealPlatform) = Arm ?>
     <?define PuTTYimp_Component_GUID = "5921D8CD-C102-43BC-AC9E-0485FF01CB9C" ?>
+    <?define PuTTYtab_Component_GUID = "917CEF9B-2E7A-446A-A295-F31064C022CB" ?>
   <?elseif $(var.RealPlatform) = Arm64 ?>
     <?define PuTTYimp_Component_GUID = "E173DF85-2EAE-474A-853B-36B1BFCF4E6E" ?>
+    <?define PuTTYtab_Component_GUID = "D87DA695-0C65-4704-9FFB-3FAD234D66F0" ?>
   <?endif ?>
 <?endif ?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
