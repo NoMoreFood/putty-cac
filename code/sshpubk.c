@@ -1005,9 +1005,6 @@ ssh2_userkey *ppk_load_s(BinarySource *src, const char *passphrase,
         alg, ptrlen_from_strbuf(public_blob),
         ptrlen_from_strbuf(private_blob));
     if (!ukey->key) {
-#ifdef PUTTY_CAC
-        sfree(ukey->comment);
-#endif
         sfree(ukey);
         ukey = NULL;
         error = "createkey failed";

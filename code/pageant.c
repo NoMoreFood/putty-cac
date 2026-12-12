@@ -324,8 +324,6 @@ static void pk_priv_free(PageantPrivateKey *priv)
 static void pk_pub_free(PageantPublicKey *pub)
 {
 #ifdef PUTTY_CAC
-    if (pub->base_pub)
-        strbuf_free(pub->base_pub);
     if (pub->provider_alt_pub)
         strbuf_free(pub->provider_alt_pub);
 #endif
