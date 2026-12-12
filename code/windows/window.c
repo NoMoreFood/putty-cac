@@ -50,7 +50,6 @@
 #define IDM_FULLSCREEN  0x0180
 #define IDM_COPY      0x0190
 #define IDM_PASTE     0x01A0
-#define IDM_TABFOCUS  0x01B0
 #define IDM_SPECIALSEP 0x0200
 
 #define IDM_SPECIAL_MIN 0x0400
@@ -338,6 +337,9 @@ static void start_backend(WinGuiSeat *wgs)
     }
 
     wgs->session_closed = false;
+#ifdef PUTTY_CAC
+    RemovePropW(wgs->term_hwnd, L"PuTTY.SessionInactive");
+#endif
 }
 
 static void close_session(void *vctx)
@@ -362,6 +364,11 @@ static void close_session(void *vctx)
         term_provide_backend(wgs->term, NULL);
         seat_update_specials_menu(&wgs->seat);
     }
+
+#ifdef PUTTY_CAC
+    // Publish restart availability independently of the terminal's display title.
+    SetPropW(wgs->term_hwnd, L"PuTTY.SessionInactive", wgs->term_hwnd);
+#endif
 
     /*
      * Show the Restart Session menu item. Do a precautionary
@@ -442,6 +449,19 @@ char *terminal_window_class_a(void)
 
 HINSTANCE hinst;
 
+#ifdef PUTTY_CAC
+#define IDM_TABFOCUS  0x01B0
+#define IDM_TABSCROLL 0x01C0
+
+// A PuTTYTab launch must still become usable if the host exits before attachment.
+static void show_unattached_terminal(void *ctx, unsigned long now)
+{
+    HWND hwnd = (HWND)ctx;
+    if (IsWindow(hwnd) && !(GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CHILD) && !IsWindowVisible(hwnd))
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+}
+#endif
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 {
     MSG msg;
@@ -457,6 +477,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     sk_init();
 
     init_common_controls();
+
+#ifdef PUTTY_CAC
+    // Capture the launch title before Windows replaces it with the application ID.
+    bool tab_launch = false;
+    if (show == SW_HIDE) {
+        STARTUPINFOW startup;
+        GetStartupInfoW(&startup);
+        tab_launch = startup.lpTitle && !wcscmp(startup.lpTitle, L"PuTTYTab");
+    }
+#endif
 
     /* Set Explicit App User Model Id so that jump lists don't cause
        PuTTY to hang on to removable media. */
@@ -795,8 +825,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     /*
      * Finally show the window!
      */
+#ifdef PUTTY_CAC
+    if (tab_launch) {
+        schedule_timer(TICKSPERSEC, show_unattached_terminal, wgs->term_hwnd);
+    } else {
+        ShowWindow(wgs->term_hwnd, show);
+        SetForegroundWindow(wgs->term_hwnd);
+    }
+#else
     ShowWindow(wgs->term_hwnd, show);
     SetForegroundWindow(wgs->term_hwnd);
+#endif
 
     term_set_focus(wgs->term, GetForegroundWindow() == wgs->term_hwnd);
     UpdateWindow(wgs->term_hwnd);
@@ -2227,6 +2266,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         return 0;
       }
       case WM_DESTROY:
+#ifdef PUTTY_CAC
+        RemovePropW(hwnd, L"PuTTY.SessionInactive");
+#endif
         show_mouseptr(wgs, true);
         PostQuitMessage(0);
         return 0;
@@ -2243,6 +2285,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_COMMAND:
       case WM_SYSCOMMAND:
         switch (wParam & ~0xF) {       /* low 4 bits reserved to Windows */
+#ifdef PUTTY_CAC
           case IDM_TABFOCUS:
             // PuTTYTab posts focus requests so its UI thread never waits for this terminal.
             if ((GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CHILD) &&
@@ -2250,6 +2293,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                 GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT) && GetFocus() == (HWND)lParam)
                 SetFocus(hwnd);
             return 0;
+          case IDM_TABSCROLL:
+            // PuTTYTab sends a 32-bit scrollback position from its own scrollbar.
+            if ((GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CHILD) && (ULONG_PTR)lParam <= INT_MAX)
+            {
+                term_scroll(wgs->term, 1, (int)lParam);
+                SetScrollPos(hwnd, SB_VERT, (int)lParam, false);
+            }
+            return 0;
+#endif
           case SC_VSCROLL:
           case SC_HSCROLL:
             if (message == WM_SYSCOMMAND) {
@@ -2279,6 +2331,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             STARTUPINFO si;
             PROCESS_INFORMATION pi;
             HANDLE filemap = NULL;
+#ifdef PUTTY_CAC
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+            wchar_t class_name[32];
+            bool tabbed = root != hwnd && GetClassNameW(root, class_name, lenof(class_name)) &&
+                !wcscmp(class_name, L"PuTTYTab");
+            if (tabbed && GetPropW(root, L"PuTTYTab.Exiting"))
+                break;
+#endif
 
             if (restricted_acl())
                 argprefix = "&R";
@@ -2342,6 +2402,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             si.dwFlags = 0;
             si.cbReserved2 = 0;
             si.lpReserved2 = NULL;
+#ifdef PUTTY_CAC
+            // Let the tab host adopt duplicates before they appear as separate windows.
+            if (tabbed && wParam == IDM_DUPSESS) {
+                si.lpTitle = "PuTTYTab";
+                si.dwFlags = STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
+            }
+#endif
             CreateProcess(b, cl, NULL, NULL, inherit_handles,
                           NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
             CloseHandle(pi.hProcess);

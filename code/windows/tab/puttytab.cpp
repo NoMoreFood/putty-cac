@@ -67,6 +67,7 @@ constexpr WPARAM PuttyCopyAll = 0x0170;
 constexpr WPARAM PuttyCopy = 0x0190;
 constexpr WPARAM PuttyPaste = 0x01A0;
 constexpr WPARAM PuttyFocus = 0x01B0;
+constexpr WPARAM PuttyScroll = 0x01C0;
 
 struct ProcessWindows
 {
@@ -155,7 +156,7 @@ static bool HasVisibleScrollbar(HWND window)
 
 static bool IsDisconnectedTerminal(const Session &session)
 {
-    return IsSessionTerminal(session) && session.detectedTitle.ends_with(L" (inactive)");
+    return IsSessionTerminal(session) && GetPropW(session.terminal, L"PuTTY.SessionInactive");
 }
 
 static bool ReadBooleanSetting(const wchar_t *name, bool fallback)
@@ -194,9 +195,14 @@ static BOOL CALLBACK FindProcessWindows(HWND window, LPARAM parameter)
     {
         if (!result.visible) result.visible = window;
 
+        // Custom PuTTY prompts can leave their owner enabled. Ignore modeless tools such as Event Log.
         wchar_t className[64]{};
-        if (!result.dialog && GetClassNameW(window, className, static_cast<int>(std::size(className))) &&
-            wcscmp(className, L"#32770") == 0)
+        if (result.dialog || !IsWindowEnabled(window) ||
+            !GetClassNameW(window, className, static_cast<int>(std::size(className)))) return TRUE;
+        HWND owner = GetWindow(window, GW_OWNER);
+        if (!wcscmp(className, L"PuTTYConfigBox") || !wcscmp(className, L"PuTTYHostKeyDialog") ||
+            !wcscmp(className, L"PuTTYHostKeyMoreInfo") ||
+            (!wcscmp(className, L"#32770") && (!owner || !IsWindowEnabled(owner))))
             result.dialog = window;
     }
     return TRUE;
@@ -488,8 +494,7 @@ class App
         }
         std::wstring executable(modulePath, length);
         size_t separator = executable.find_last_of(L"\\/");
-        puttyDirectory_ = separator == std::wstring::npos ? L"." : executable.substr(0, separator);
-        puttyPath_ = puttyDirectory_ + L"\\putty.exe";
+        puttyPath_ = executable.substr(0, separator + 1) + L"putty.exe";
 
         using SetAppId = HRESULT(WINAPI *)(PCWSTR);
         HMODULE shell = GetModuleHandleW(L"shell32.dll");
@@ -699,8 +704,9 @@ class App
             if (LOWORD(wParam) == IDC_CONNECT_BUTTON && HIWORD(wParam) == BN_CLICKED) ConnectFromBar();
             else if (LOWORD(wParam) == IDC_CONNECT_SESSION && HIWORD(wParam) == CBN_EDITCHANGE)
                 AutoCompleteConnectBar();
-            else if (LOWORD(wParam) == IDC_CONNECT_SESSION && HIWORD(wParam) == CBN_DROPDOWN)
-                RebuildSavedSessionsMenu();
+            else if (LOWORD(wParam) == IDC_CONNECT_SESSION &&
+                (HIWORD(wParam) == CBN_SETFOCUS || HIWORD(wParam) == CBN_DROPDOWN))
+                RefreshSavedSessions();
             else HandleCommand(LOWORD(wParam));
             return 0;
         case WM_VSCROLL:
@@ -712,7 +718,7 @@ class App
             break;
         case WM_NOTIFY: return HandleNotification(*reinterpret_cast<NMHDR *>(lParam));
         case WM_INITMENUPOPUP:
-            if (reinterpret_cast<HMENU>(wParam) == savedMenu_) RebuildSavedSessionsMenu();
+            if (reinterpret_cast<HMENU>(wParam) == savedMenu_) RefreshSavedSessions();
             else if (reinterpret_cast<HMENU>(wParam) == tabColorMenu_) BuildColorMenu(tabColorMenu_, false);
             else if (reinterpret_cast<HMENU>(wParam) == groupMenu_) BuildGroupMenu(groupMenu_);
             UpdateMenuState();
@@ -780,6 +786,7 @@ class App
         case WM_DESTROY:
             KillTimer(frame_, PollTimer);
             search_.Shutdown();
+            RemovePropW(frame_, L"PuTTYTab.Exiting");
             if (tabs_) RemoveWindowSubclass(tabs_, TabProc, TabHostSubclass);
             if (connectEdit_) RemoveWindowSubclass(connectEdit_, ConnectProc, ConnectBarSubclass);
             DetachAll();
@@ -895,7 +902,7 @@ class App
         SendMessageW(tabTooltips, TTM_SETMAXTIPWIDTH, 0,
             MulDiv(640, GetDpiForWindow(tabs_), USER_DEFAULT_SCREEN_DPI));
         theme::ApplyMenuBar(frame_, menu_);
-        RebuildSavedSessionsMenu();
+        RefreshSavedSessions();
         UpdateStatus();
         return true;
     }
@@ -903,6 +910,7 @@ class App
     void HandleCommand(UINT command)
     {
         // Resolve dynamic saved-session commands before dispatching fixed menu actions.
+        if (exiting_ && (command == IDM_FILE_ARGUMENTS || command == IDM_FILE_DUPLICATE)) return;
         if (command >= IDM_SAVED_SESSION_FIRST && command <= IDM_SAVED_SESSION_LAST)
         {
             size_t index = command - IDM_SAVED_SESSION_FIRST;
@@ -1275,7 +1283,15 @@ class App
 
     void ConnectFromBar()
     {
+        if (exiting_) return;
+
         // Resolve an exact saved-session name or pass a direct host to PuTTY.
+        if (!RefreshSavedSessions())
+        {
+            MessageBoxW(frame_, L"Unable to refresh saved sessions. Check the session name and try again.",
+                WindowTitle, MB_OK | MB_ICONERROR);
+            return;
+        }
         std::wstring value = WindowText(connectCombo_);
         auto saved = std::ranges::find_if(savedSessions_, [&value](const std::wstring &candidate)
             { return _wcsicmp(candidate.c_str(), value.c_str()) == 0; });
@@ -1312,6 +1328,7 @@ class App
     void FocusConnectBar()
     {
         // Reveal and focus the connect bar from SecureCRT's familiar Alt+R shortcut.
+        if (exiting_) return;
         if (fullscreen_) ToggleFullscreen();
         if (!connectBarVisible_)
         {
@@ -1321,8 +1338,8 @@ class App
         }
         SetForegroundWindow(frame_);
         SetFocus(connectCombo_);
-        SendMessageW(connectCombo_, CB_SETEDITSEL, 0, MAKELPARAM(0, -1));
         ComboBox_ShowDropdown(connectCombo_, TRUE);
+        SendMessageW(connectEdit_, EM_SETSEL, 0, -1);
     }
 
     void RenameCurrentSession()
@@ -1520,6 +1537,7 @@ class App
     void Launch(const std::wstring &arguments)
     {
         // Resolve and quote the sibling PuTTY executable with caller-supplied arguments.
+        if (exiting_) return;
         DWORD attributes = GetFileAttributesW(puttyPath_.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
         {
@@ -1534,11 +1552,12 @@ class App
 
         // Start PuTTY hidden and suspend it until it joins the session-tracking job.
         STARTUPINFOW startup{sizeof(startup)};
+        startup.lpTitle = const_cast<wchar_t *>(WindowClassName);
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION processInfo{};
         if (!CreateProcessW(puttyPath_.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr, puttyDirectory_.c_str(), &startup, &processInfo))
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr, &startup, &processInfo))
         {
             MessageBoxW(frame_, ErrorText(L"Starting putty.exe").c_str(), WindowTitle, MB_OK | MB_ICONERROR);
             return;
@@ -1645,21 +1664,24 @@ class App
             if (!session.terminal && detected.terminal)
             {
                 session.terminal = detected.terminal;
-                if (session.closing && PostMessageW(session.terminal, WM_CLOSE, 0, 0))
-                    session.closeRequestedAt = GetTickCount64();
+                session.closeRequestedAt = 0;
             }
             if (!session.closing && session.terminal && !session.attached && !session.attachFailed &&
                 !IsHungAppWindow(session.terminal) && WaitForInputIdle(session.process.get(), 0) == 0)
                 Attach(session);
 
-            bool terminalEnabled = session.terminal && IsWindowEnabled(session.terminal);
-            if (session.closing && session.terminal && !terminalEnabled) session.closeBlocked = true;
-            if (session.closing && !session.terminal && !session.closeRequestedAt && detected.visible &&
-                PostMessageW(detected.visible, WM_CLOSE, 0, 0))
-                session.closeRequestedAt = GetTickCount64();
-            bool closeCancelled =
-                session.closing && terminalEnabled && session.closeRequestedAt &&
-                (session.closeBlocked || GetTickCount64() - session.closeRequestedAt >= CloseRequestTimeout);
+            // Wait for a usable close target, and allow a cancelled confirmation to be retried.
+            HWND target = session.terminal ? session.terminal :
+                detected.dialog ? detected.dialog : detected.visible;
+            bool closeCancelled = false;
+            if (session.closing && target)
+            {
+                if (!session.closeRequestedAt) PostClose(session, target);
+                else if (!IsWindowEnabled(target)) session.closeBlocked = true;
+                else if (!IsHungAppWindow(target))
+                    closeCancelled = session.closeBlocked ||
+                        GetTickCount64() - session.closeRequestedAt >= CloseRequestTimeout;
+            }
             if (closeCancelled)
             {
                 session.closing = false;
@@ -1667,11 +1689,9 @@ class App
                 session.closeRequestedAt = 0;
                 exitCancelled = true;
             }
-            HWND titledWindow = session.terminal ? session.terminal :
-                detected.dialog ? detected.dialog : detected.visible;
-            if (titledWindow)
+            if (target)
             {
-                std::wstring title = WindowText(titledWindow);
+                std::wstring title = WindowText(target);
                 if (!title.empty() && title != session.detectedTitle) SetDetectedTitle(index, title);
             }
 
@@ -1682,7 +1702,7 @@ class App
 
         // Remove completed sessions and resolve any pending host exit.
         for (auto iterator = finished.rbegin(); iterator != finished.rend(); ++iterator) RemoveSession(*iterator);
-        if (exitCancelled) exiting_ = false;
+        if (exitCancelled && exiting_) SetExiting(false);
         if (exiting_ && sessions_.empty()) DestroyWindow(frame_);
         else
         {
@@ -2058,6 +2078,13 @@ class App
         bool visible = scrollbar_ && session && session->attached && session->hasScrollbar &&
             IsSessionTerminal(*session) && IsWindowVisible(session->terminal) &&
             GetScrollInfo(session->terminal, SB_VERT, &scroll);
+        // A lost capture or a different session ends tracking even if SB_ENDSCROLL never arrives.
+        bool enabled = visible && IsWindowEnabled(session->terminal) && !IsHungAppWindow(session->terminal);
+        if (trackingTerminal_ && (!enabled || trackingTerminal_ != session->terminal || GetCapture() != scrollbar_))
+        {
+            if (GetCapture() == scrollbar_) SendMessageW(scrollbar_, WM_CANCELMODE, 0, 0);
+            trackingTerminal_ = nullptr;
+        }
         if (!visible)
         {
             if (scrollbar_ && IsWindowVisible(scrollbar_)) ShowWindow(scrollbar_, SW_HIDE);
@@ -2075,7 +2102,7 @@ class App
         rectangle.left = rectangle.right;
         rectangle.right += scrollbarWidth;
 
-        if (!scrollbarTracking_)
+        if (!trackingTerminal_)
         {
             SCROLLINFO current{sizeof(current), SIF_RANGE | SIF_PAGE | SIF_POS};
             bool changed = !GetScrollInfo(scrollbar_, SB_CTL, &current) || current.nMin != scroll.nMin ||
@@ -2086,7 +2113,6 @@ class App
                 SetScrollInfo(scrollbar_, SB_CTL, &scroll, TRUE);
             }
         }
-        bool enabled = IsWindowEnabled(session->terminal) && !IsHungAppWindow(session->terminal);
         if (!!IsWindowEnabled(scrollbar_) != enabled) EnableWindow(scrollbar_, enabled);
         RECT current{};
         GetWindowRect(scrollbar_, &current);
@@ -2103,31 +2129,30 @@ class App
     {
         // Forward proxy scrollbar actions to the active embedded terminal.
         UINT request = LOWORD(value);
+        HWND previous = std::exchange(trackingTerminal_, nullptr);
         Session *session = CurrentSession();
         if (!session || !session->attached || !IsSessionTerminal(*session) || !IsWindowEnabled(session->terminal) ||
-            IsHungAppWindow(session->terminal))
-            return;
-
-        // Prime PuTTY's full-width position before forwarding WM_VSCROLL's 16-bit thumb value.
-        bool thumb = request == SB_THUMBTRACK || request == SB_THUMBPOSITION;
-        SCROLLINFO native{sizeof(native), SIF_POS};
-        int position = HIWORD(value);
-        if (thumb)
+            IsHungAppWindow(session->terminal) || (previous && previous != session->terminal))
         {
-            SCROLLINFO proxy{sizeof(proxy), SIF_TRACKPOS};
-            if (!GetScrollInfo(scrollbar_, SB_CTL, &proxy) || !GetScrollInfo(session->terminal, SB_VERT, &native))
-                return;
-            position = proxy.nTrackPos;
-            SCROLLINFO primed{sizeof(primed), SIF_POS, 0, 0, 0, position};
-            SetScrollInfo(session->terminal, SB_VERT, &primed, FALSE);
+            SyncScrollbar();
+            return;
         }
 
-        scrollbarTracking_ = request == SB_THUMBTRACK;
+        // Send the full thumb position directly. PuTTY owns and updates its native scrollbar.
+        bool thumb = request == SB_THUMBTRACK || request == SB_THUMBPOSITION;
+        SCROLLINFO proxy{sizeof(proxy), SIF_TRACKPOS};
+        if (thumb && !GetScrollInfo(scrollbar_, SB_CTL, &proxy))
+        {
+            SyncScrollbar();
+            return;
+        }
+
         DWORD_PTR result = 0;
-        bool sent = SendMessageTimeoutW(session->terminal, WM_VSCROLL, MAKEWPARAM(request, LOWORD(position)), 0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK, PollInterval, &result) != 0;
-        if (!sent && thumb) SetScrollInfo(session->terminal, SB_VERT, &native, TRUE);
-        if (!scrollbarTracking_) SyncScrollbar();
+        bool sent = SendMessageTimeoutW(session->terminal, thumb ? WM_SYSCOMMAND : WM_VSCROLL,
+            thumb ? PuttyScroll : request, thumb ? proxy.nTrackPos : 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            PollInterval, &result) != 0;
+        if (sent && request == SB_THUMBTRACK) trackingTerminal_ = session->terminal;
+        if (!trackingTerminal_) SyncScrollbar();
         if (request == SB_ENDSCROLL) FocusCurrentSession();
     }
 
@@ -2154,14 +2179,15 @@ class App
     {
         // Prefer active dialogs, then embedded or separate terminal windows.
         Session *session = CurrentSession();
-        if (!session || (IsSessionTerminal(*session) && IsHungAppWindow(session->terminal))) return;
+        if (!session) return;
         ProcessWindows windows = WindowsForProcess(session->processId);
-        if (windows.dialog && (!IsSessionTerminal(*session) || !IsWindowEnabled(session->terminal)))
+        if (windows.dialog)
         {
             ShowWindowAsync(windows.dialog, SW_RESTORE);
             SetForegroundWindow(windows.dialog);
             return;
         }
+        if (IsSessionTerminal(*session) && IsHungAppWindow(session->terminal)) return;
         if (session->attached && IsSessionTerminal(*session))
         {
             if (!HostForeground()) SetForegroundWindow(frame_);
@@ -2169,7 +2195,7 @@ class App
             PostMessageW(session->terminal, WM_SYSCOMMAND, PuttyFocus, reinterpret_cast<LPARAM>(GetFocus()));
             return;
         }
-        HWND target = windows.dialog ? windows.dialog : windows.terminal ? windows.terminal : windows.visible;
+        HWND target = windows.terminal ? windows.terminal : windows.visible;
         if (target == windows.terminal && !session->attachFailed) return;
         if (target)
         {
@@ -2247,30 +2273,27 @@ class App
         else UpdateStatus();
     }
 
+    static void PostClose(Session &session, HWND target)
+    {
+        if (IsWindowEnabled(target) && PostMessageW(target, WM_CLOSE, 0, 0))
+            session.closeRequestedAt = GetTickCount64();
+    }
+
     void RequestClose(size_t index, bool force = false)
     {
         // Route close requests to the terminal or its currently visible PuTTY dialog.
         if (index >= sessions_.size()) return;
         Session &session = sessions_[index];
-        if (session.locked && !force) return;
+        if (session.closing || (session.locked && !force)) return;
         session.closing = true;
-        session.closeBlocked = false;
-        session.closeRequestedAt = 0;
-        if (IsSessionTerminal(session))
-        {
-            if (PostMessageW(session.terminal, WM_CLOSE, 0, 0)) session.closeRequestedAt = GetTickCount64();
-        }
-        else
-        {
-            ProcessWindows windows = WindowsForProcess(session.processId);
-            HWND target = windows.dialog ? windows.dialog : windows.visible;
-            if (target && PostMessageW(target, WM_CLOSE, 0, 0)) session.closeRequestedAt = GetTickCount64();
-        }
+        if (IsSessionTerminal(session)) PostClose(session, session.terminal);
         UpdateStatus();
     }
 
     void RequestCloseAll(bool force = false)
     {
+        // Include duplicates that PuTTY started since the last poll.
+        AdoptJobProcesses();
         for (size_t index = 0; index < sessions_.size(); ++index) RequestClose(index, force);
     }
 
@@ -2285,6 +2308,16 @@ class App
             return;
         }
         DestroyWindow(frame_);
+    }
+
+    void SetExiting(bool exiting)
+    {
+        // Keep host and embedded launch commands in sync until shutdown finishes or is cancelled.
+        exiting_ = exiting;
+        if (exiting) SetPropW(frame_, L"PuTTYTab.Exiting", frame_);
+        else RemovePropW(frame_, L"PuTTYTab.Exiting");
+        EnableWindow(connectCombo_, !exiting);
+        EnableWindow(connectButton_, !exiting);
     }
 
     void BeginExit()
@@ -2315,7 +2348,7 @@ class App
             return;
         }
 
-        exiting_ = true;
+        SetExiting(true);
         RequestCloseAll(true);
         UpdateStatus();
     }
@@ -2366,51 +2399,56 @@ class App
         FocusCurrentSession();
     }
 
-    void RebuildSavedSessionsMenu()
+    bool RefreshSavedSessions()
     {
-        // Enumerate portable-aware PuTTY sessions and rebuild the launch menu.
-        std::wstring connectText = connectCombo_ ? WindowText(connectCombo_) : L"";
-        while (GetMenuItemCount(savedMenu_) > 0) DeleteMenu(savedMenu_, 0, MF_BYPOSITION);
-        if (connectCombo_) ComboBox_ResetContent(connectCombo_);
-        savedSessions_.clear();
+        // Publish a new list only after the entire portable or registry store was read successfully.
+        std::vector<std::wstring> sessions;
         HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, SessionRegistryPath, 0, KEY_ENUMERATE_SUB_KEYS, &key) == ERROR_SUCCESS)
+        LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, SessionRegistryPath, 0, KEY_ENUMERATE_SUB_KEYS, &key);
+        if (status == ERROR_SUCCESS)
         {
             std::array<wchar_t, 256> name{};
             for (DWORD index = 0;; ++index)
             {
-                LSTATUS status = RegEnumKeyW(key, index, name.data(), static_cast<DWORD>(name.size()));
-                if (status == ERROR_NO_MORE_ITEMS) break;
-                if (status != ERROR_SUCCESS) continue;
+                status = RegEnumKeyW(key, index, name.data(), static_cast<DWORD>(name.size()));
+                if (status != ERROR_SUCCESS) break;
                 std::wstring decoded = DecodeSessionName(name.data());
-                if (_wcsicmp(decoded.c_str(), L"Default Settings") != 0) savedSessions_.push_back(std::move(decoded));
+                if (_wcsicmp(decoded.c_str(), L"Default Settings") != 0) sessions.push_back(std::move(decoded));
             }
             RegCloseKey(key);
+            sessionListError_ = status != ERROR_NO_MORE_ITEMS;
         }
+        else sessionListError_ = status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND;
+        if (sessionListError_) return false;
 
-        // Sort and render menu-safe labels within the reserved command range.
-        std::ranges::sort(savedSessions_,
-            [](const std::wstring &left, const std::wstring &right)
-            {
-                return _wcsicmp(left.c_str(), right.c_str()) < 0;
-            });
-        size_t maximum = IDM_SAVED_SESSION_LAST - IDM_SAVED_SESSION_FIRST + 1;
-        if (savedSessions_.empty())
+        // Avoid resetting the editable combo while the user is typing or opening the dropdown.
+        std::ranges::sort(sessions, [](const auto &left, const auto &right)
         {
-            AppendMenuW(savedMenu_, MF_STRING | MF_GRAYED, 0, L"(No saved sessions)");
-            if (connectCombo_) SetWindowTextW(connectCombo_, connectText.c_str());
-            return;
-        }
+            return _wcsicmp(left.c_str(), right.c_str()) < 0;
+        });
+        if (sessions == savedSessions_ && GetMenuItemCount(savedMenu_) > 0) return true;
+        savedSessions_ = std::move(sessions);
+        std::wstring text = WindowText(connectCombo_);
+        DWORD start = 0, end = 0;
+        SendMessageW(connectEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        ComboBox_ResetContent(connectCombo_);
+        while (GetMenuItemCount(savedMenu_) > 0) DeleteMenu(savedMenu_, 0, MF_BYPOSITION);
 
-        for (size_t index = 0; index < std::min(savedSessions_.size(), maximum); ++index)
+        // Keep all sessions available in the Connect Bar even if the menu command range is full.
+        constexpr size_t maximum = IDM_SAVED_SESSION_LAST - IDM_SAVED_SESSION_FIRST + 1;
+        for (size_t index = 0; index < savedSessions_.size(); ++index)
         {
-            if (connectCombo_) ComboBox_AddString(connectCombo_, savedSessions_[index].c_str());
+            ComboBox_AddString(connectCombo_, savedSessions_[index].c_str());
+            if (index >= maximum) continue;
             std::wstring label = EscapeLabel(savedSessions_[index]);
             AppendMenuW(savedMenu_, MF_STRING, IDM_SAVED_SESSION_FIRST + index, label.c_str());
         }
+        if (savedSessions_.empty()) AppendMenuW(savedMenu_, MF_STRING | MF_GRAYED, 0, L"(No saved sessions)");
         if (savedSessions_.size() > maximum)
             AppendMenuW(savedMenu_, MF_STRING | MF_GRAYED, 0, L"(Additional sessions omitted)");
-        if (connectCombo_) SetWindowTextW(connectCombo_, connectText.c_str());
+        SetWindowTextW(connectCombo_, text.c_str());
+        SendMessageW(connectEdit_, EM_SETSEL, start, end);
+        return true;
     }
 
     void UpdateMenuState(HMENU menu = nullptr)
@@ -2483,15 +2521,16 @@ class App
             if (session->closing && session->terminal && !IsWindowEnabled(session->terminal))
                 state = L"Close confirmation open";
             else if (session->closing) state = L"Closing...";
+            else if (windows.dialog) state = L"PuTTY dialog open";
             else if (session->attachFailed) state = L"Running in a separate window";
             else if (!session->terminal) state = L"Waiting for PuTTY...";
-            else if (windows.dialog) state = L"PuTTY dialog open";
             else if (IsHungAppWindow(session->terminal)) state = L"PuTTY is not responding";
             else if (IsDisconnectedTerminal(*session)) state = L"Session inactive";
             else state = L"PuTTY terminal active";
             if (session->group) state += L" | Group: " + session->group->name;
             if (session->locked) state += L" | Tab locked";
         }
+        if (sessionListError_) state = L"Unable to refresh saved sessions";
         if (exiting_) state = L"Waiting for sessions to close...";
 
         std::array text{std::move(count), std::move(state),
@@ -2744,6 +2783,7 @@ class App
     HWND page_ = nullptr;
     HWND scrollbar_ = nullptr;
     HWND status_ = nullptr;
+    HWND trackingTerminal_ = nullptr;
     HWND fullscreenExit_ = nullptr;
     HMENU menu_ = nullptr;
     HMENU savedMenu_ = nullptr;
@@ -2760,7 +2800,6 @@ class App
     std::vector<std::shared_ptr<TabGroup>> groups_;
     std::vector<std::wstring> savedSessions_;
     std::wstring puttyPath_;
-    std::wstring puttyDirectory_;
     std::wstring tooltipText_;
     std::array<std::wstring, 3> statusText_;
     std::array<KeyState, 256> keys_{};
@@ -2776,10 +2815,10 @@ class App
     bool fullscreen_ = false;
     bool statusVisible_ = true;
     bool connectBarVisible_ = true;
+    bool sessionListError_ = false;
     bool autocompletingConnectBar_ = false;
     bool completingConnectInput_ = false;
     bool draggingTab_ = false;
-    bool scrollbarTracking_ = false;
     bool exiting_ = false;
 };
 
