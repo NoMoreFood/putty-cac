@@ -224,6 +224,7 @@ add_sources_from_current_dir(crypto
 ../import.c
 ../cert/cert_portable.c
 ../cert/cert_common.c
+../cert/cert_ssh.c
 ../cert/cert_capi.c
 ../cert/cert_capi_tools.cc
 ../cert/cert_fido.c

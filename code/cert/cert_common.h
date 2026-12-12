@@ -68,11 +68,6 @@ EXTERN BOOL cert_parse_x509_public_blob(LPCSTR szKeyAlg,
 	LPCBYTE pBlob, size_t iBlobLen,
 	LPCBYTE * ppBody, size_t * piBodyLen,
 	LPCBYTE * ppLeafCert, size_t * piLeafCertLen);
-EXTERN BOOL cert_der_read_tlv(LPCBYTE * ppData, LPCBYTE pEnd,
-	PBYTE pTag, LPCBYTE * ppValue, size_t * piValueLen);
-EXTERN BOOL cert_x509_subject_public_key(LPCBYTE pCert, size_t iCertLen,
-	LPCBYTE * ppAlgorithm, size_t * piAlgorithmLen,
-	LPCBYTE * ppPublicKey, size_t * piPublicKeyLen);
 EXTERN BOOL cert_x509_rsa_public_key(LPCBYTE pCert, size_t iCertLen,
 	LPCBYTE * ppModulus, size_t * piModulusLen,
 	LPCBYTE * ppExponent, size_t * piExponentLen);
@@ -121,10 +116,6 @@ EXTERN BOOL cert_sign(struct ssh2_userkey * userkey,
 	LPCBYTE pExpectedBlob, size_t iExpectedBlobLen,
 	LPCBYTE pDataToSign, int iDataToSignLen, int iAgentFlags,
 	struct strbuf * pSignature);
-EXTERN BOOL cert_public_blob_matches(struct ssh2_userkey * userkey,
-	LPCBYTE pExpectedBlob, size_t iExpectedBlobLen);
-EXTERN BOOL cert_build_x509_public_blob_body(PCCERT_CONTEXT pCertContext, HCERTSTORE hCertStore,
-	unsigned char ** ppBlob, size_t * pBlobLen);
 EXTERN struct ssh2_userkey * cert_load_key_with_x509(LPCSTR szCert, BOOL bAttemptX509);
 EXTERN struct ssh2_userkey * cert_load_key(LPCSTR szCert);
 EXTERN VOID cert_display_cert(LPCSTR szCert, HWND hWnd);
