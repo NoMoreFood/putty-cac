@@ -1,84 +1,123 @@
 # PuTTY CAC
-PuTTY CAC is a fork of PuTTY, a popular Secure Shell (SSH) terminal. It adds support for using the Windows Certificate API (CAPI), PKCS #11 libraries, and Fast Identity Online (FIDO) authenticators to perform SSH public key authentication.
 
-PuTTY CAC works with many types of cryptographic authenticators, including YubiKeys and common smart card models. On Windows 11, FIDO support can also use compatible phone-based authenticators on Android and iPhone through Windows' built-in passkey/FIDO2 integration. The "CAC" in "PuTTY CAC" refers to Common Access Card, a smart card used in US Government facilities and one of the original drivers behind this project.
+PuTTY CAC is a fork of PuTTY for Windows that lets you sign in to SSH servers with smart cards, hardware tokens such as YubiKeys, Windows certificates, and FIDO authenticators. You can use these keys directly in PuTTY or through Pageant, the SSH authentication agent.
 
-PuTTY CAC is maintained independently of the US Government by the open source community.
+The project takes its name from the Common Access Card (CAC), a smart card used by the U.S. government. The open source community maintains PuTTY CAC independently of the U.S. government.
 
-You can download the latest release of PuTTY CAC here: https://github.com/NoMoreFood/putty-cac/releases
-
-PuTTY CAC source code and binaries are free to use for any purpose. The license can be found here: https://github.com/NoMoreFood/putty-cac/blob/master/code/LICENCE
+[Download PuTTY CAC](https://github.com/NoMoreFood/putty-cac/releases) as an MSI installer or ZIP archive for x64, ARM64, or x86. The source code and binaries are free to use for any purpose under the [license](LICENSE).
 
 ## Prerequisites
-* Microsoft Windows 10 or later
-* For CAPI support, install an appropriate Windows smart card mini-driver. This is typically provided by the smart card manufacturer, though many common hardware tokens are supported by OpenSC.
-* For PKCS support, install a PKCS #11 library (typically a DLL file) to interface with the hardware token. This is typically provided by the smart card manufacturer, though many common hardware tokens are supported by OpenSC.
-* For FIDO support, use a FIDO authenticator supported by Windows. On Windows 11, this can include compatible phone-based authenticators (Android/iPhone) in addition to physical hardware keys.
+
+Use Microsoft Windows 10 or later. The requirements depend on how you access your key.
+
+* **Windows certificate store (CAPI)** — Use a certificate with an associated private key in the current user's Personal store. For smart cards, install the manufacturer's minidriver if Windows doesn't already support the card.
+* **PKCS #11** — Install a PKCS #11 DLL that matches the architecture of the PuTTY CAC executable. Your token manufacturer or a project such as OpenSC may provide one.
+* **FIDO** — Use a Windows-compatible security key. On Windows 11, you can also use a compatible Android phone or iPhone through Windows' built-in passkey support.
+
+## Post-Quantum Cryptography (PQC)
+
+PuTTY CAC supports ML-DSA-44, ML-DSA-65, and ML-DSA-87 for **SSH user authentication**. The certificate must contain an ML-DSA public key, and the server must accept the corresponding SSH algorithm, such as `ssh-mldsa-65` or `x509v3-mldsa-65`.
+
+**If you use a smart card or other hardware token, the token itself must support signing with the selected ML-DSA parameter set.** For CAPI, you also need a Windows CNG key storage provider that supports ML-DSA. For PKCS #11, the library must support the `CKM_ML_DSA` signing mechanism.
+
+**SSH key exchange** is independent of user authentication. PuTTY CAC can negotiate a hybrid key exchange using ML-KEM or NTRU Prime with a compatible server. For example, you can use `mlkem768x25519-sha256` even when signing in with an RSA, ECDSA, or FIDO key.
 
 ## Usage
-You can find basic usage instructions on the US Government ID Management website under the "SSH Using PuTTY-CAC" section:
 
-[https://www.idmanagement.gov/implement/scl-ssh](https://www.idmanagement.gov/implement/scl-ssh/)
+1. In PuTTY, open **Connection > SSH > Certificate** and choose **Set CAPI Cert**, **Set PKCS Cert**, or **Set FIDO Key**. Selecting a key enables certificate or key authentication for the session.
+2. For standard OpenSSH public key authentication, choose **Copy To Clipboard** and add the copied line to your account's `~/.ssh/authorized_keys` file on the server. Hold Shift while copying to omit the certificate subject from the comment.
+3. Return to **Session**, enter the host name, and choose **Open**. Save the session first if you want to reuse the selection.
 
-The "Copy To Clipboard" buttons in PuTTY's Connection/SSH/Certificate panel and Pageant's key list include the
-certificate subject in the copied key's comment by default. Hold Shift while activating either button to omit the subject.
+To use the same key across applications, right-click Pageant's notification area icon and choose **Add CAPI Cert**, **Add PKCS Cert**, or **Add FIDO Key**. Pageant's key list also supports **Copy To Clipboard** and the Shift shortcut.
+
+For a walkthrough with a PIV card, see [SSH Using PuTTY-CAC](https://www.idmanagement.gov/implement/scl-ssh/#ssh-using-putty-cac).
+
+### Creating and Importing Keys
+
+Under **Connection > SSH > Certificate**, use **CAPI Tools** to create a self-signed certificate or **FIDO Tools** to create a key, import an OpenSSH security key file, or import resident keys from a token. **Import Keys** requires administrator privileges and `puttyimp.exe` in the same directory as `putty.exe`.
+
+### Portable Settings
+
+In PuTTY's **Portable** panel, choose **Export to putty.dat** and restart PuTTY. When `putty.dat` is beside the executable, PuTTY reads and saves settings there instead of in the registry. **Import from putty.dat** copies the settings back to the registry and overwrites matching values.
 
 ### Tabbed Sessions
 
-PuTTYTab (`puttytab.exe`) hosts independent PuTTY processes in one tabbed window. It includes saved-session and
-arbitrary-argument launchers, saved-session autocomplete from its Connect Bar, exact duplication of a running session,
-tab rename/reorder/close-protection actions, PuTTY's runtime session commands, full-screen and always-on-top modes, and
-graceful multi-session shutdown. Double-click a tab to rename it, drag tabs to reorder them, middle-click a tab to close
-it, or double-click empty tab-strip space to open a new session. Locked tabs ignore tab-level close actions but still
-close after explicit whole-application exit confirmation.
+PuTTYTab hosts independent PuTTY processes in one window. Keep `puttytab.exe` and `putty.exe` in the same directory. Run `puttytab.exe` alone to start with an empty window, or pass PuTTY arguments such as `puttytab.exe -load "My Session"` or `puttytab.exe -ssh user@example.com`.
 
-Run `puttytab.exe` without arguments to open an empty tabbed window. Choose New Session (Ctrl+Shift+T) to open
-PuTTY's standard configuration dialog, or pass any normal PuTTY command line, such as
-`puttytab.exe -load "My Session"` or `puttytab.exe -ssh user@example.com`. PuTTYTab and `putty.exe` must remain in
-the same directory.
+Use the Connect Bar to enter a host or autocomplete a saved session. Double-click empty space on the tab strip to open a session. Double-click a tab to rename it, drag it to reorder it, or middle-click it to close it. Right-click a tab to change its color, assign it to a group, or lock it against accidental closure. When you exit PuTTYTab, you can close all sessions, including locked tabs, or leave them running in separate windows.
 
-The main shortcuts are Alt+R for the Connect Bar, Ctrl+Shift+T for a new session, Ctrl+Shift+D to duplicate the current
-session, Ctrl+Shift+R to reconnect an inactive session, Ctrl+Shift+W or Ctrl+F4 to close a tab, Ctrl+Tab and
-Ctrl+Shift+Tab to switch tabs, Ctrl+Shift+Page Up/Page Down to reorder tabs, Ctrl+1 through Ctrl+9 to select a tab, and
-F11 for full screen.
+The **View** menu includes **Always on Top** and **Make URLs Clickable**.
+
+| Action | Shortcut |
+| --- | --- |
+| Focus the Connect Bar | Alt+R |
+| New session / Open with arguments | Ctrl+Shift+T / Ctrl+Shift+N |
+| Duplicate session / Reconnect inactive session | Ctrl+Shift+D / Ctrl+Shift+R |
+| Find / Find next / Find previous | Ctrl+Shift+F / Ctrl+F3 / Ctrl+Shift+F3 |
+| Next / Previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
+| Select a tab | Ctrl+1 through Ctrl+9 |
+| Move tab left / right | Ctrl+Shift+Page Up / Ctrl+Shift+Page Down |
+| Close tab | Ctrl+Shift+W or Ctrl+F4 |
+| Toggle full screen | F11 or Alt+Enter |
 
 ## Command Line Usage
-PuTTY CAC supports the same command line options as PuTTY, plus additional PuTTY CAC-specific options.
 
-For any PuTTY utility, you can use a certificate thumbprint or application identifier in place of a PuTTY key file path. For example:
-* Connect to user@host using the certificate with thumbprint '716B8B58D8F2C3A7F98F3F645161B1BF9818B689' from the user certificate store:  
-`putty.exe user@host -i CAPI:716B8B58D8F2C3A7F98F3F645161B1BF9818B689`
-* Connect to user@host using the certificate with thumbprint 'B8B58D8F2C3A7F98F3F645161B1BF9818B689716' and PKCS library 'PKCS.dll':  
-`putty.exe user@host -i PKCS:B8B58D8F2C3A7F98F3F645161B1BF9818B689716=C:\PKCS.dll`  
-* Connect to user@host using the FIDO key identified by 'ssh:MyFidoKey' from the PuTTY CAC FIDO key cache:  
-`putty.exe user@host -i FIDO:ssh:MyFidoKey`
+With PuTTY, Plink, PSCP, or PSFTP, pass a certificate or FIDO key to `-i` in place of a private key file. For CAPI and PKCS #11, use the certificate's 40-digit hexadecimal SHA-1 thumbprint without spaces. For PKCS #11, append `=` and the full path to the DLL. For FIDO, use the application name from the PuTTY CAC key cache.
 
-PuTTY executables (putty.exe, pageant.exe, psftp.exe) support the following additional command line options. Most of these options are focused on Pageant behavior and can also be set from its user interface. Once set, these options apply automatically to subsequent executions unless explicitly unset. Settings that filter Pageant certificate selection dialogs also affect certificate selection dialogs in the standard PuTTY application:
-* Automatically load any compatible CAPI certificates at startup: `-autoload`,`-autoloadoff`
-* Save key list between PuTTY executions: `-savecertlist`,`-savecertlistoff`
-* Enable supplementary PIN caching in Pageant: `-forcepincache`,`-forcepincacheoff`
-* Require PINs again in Pageant after a USB token such as a YubiKey is unplugged (does not apply to a card pulled from a reader that stays connected): `-forgetpinonremoval`,`-forgetpinonremovaloff`
-* Prompt when certificate signing operation is requested: `-certauthprompting`,`-certauthpromptingoff`
-* Attempt X.509v3 certificate authentication when the server advertises it per RFC 6187: `-x509`,`-x509off`
-* Offer certificates and FIDO keys before other keys held by Pageant, so they are tried before a server's authentication attempt limit is reached (applies when Pageant starts): `-providerkeysfirst`,`-providerkeysfirstoff`
-* Only display trusted certificates in certificate selection dialogs: `-trustedcertsonly`,`-trustedcertsonlyoff`
-* Do not display expired certificates in certificate selection dialogs: `-ignoreexpiredcerts`,`-ignoreexpiredcertsoff`
-* Disable all filtering in certificate selection dialogs: `-allowanycert`,`-allowanycertoff`
+```bat
+putty.exe -i CAPI:716B8B58D8F2C3A7F98F3F645161B1BF9818B689 user@host
+putty.exe -i "PKCS:B8B58D8F2C3A7F98F3F645161B1BF9818B689716=C:\Program Files\Vendor\PKCS.dll" user@host
+putty.exe -i FIDO:ssh:MyFidoKey user@host
+```
+
+Use `-i CAPI:*` to choose a certificate when connecting. With `-i CAPI:**`, PuTTY automatically selects the certificate if exactly one matches the filters. Pageant accepts the same identifiers as positional arguments, for example `pageant.exe FIDO:ssh:MyFidoKey`.
+
+### Persistent Options
+
+PuTTY, Plink, PSCP, PSFTP, and Pageant share the following settings across sessions and launches. You can also change most of them from Pageant's menu. Certificate filters apply to the selection dialogs and Pageant's automatic certificate loading.
+
+| Enable | Disable | Effect |
+| --- | --- | --- |
+| `-autoload` | `-autoloadoff` | Load eligible CAPI certificates and cached FIDO keys when Pageant starts. |
+| `-savecertlist` | `-savecertlistoff` | Remember selected certificates and FIDO keys between Pageant runs. Disabling this clears the saved list. |
+| `-providerkeysfirst` | `-providerkeysfirstoff` | Offer certificates and FIDO keys before other keys. This helps on servers that limit authentication attempts. Takes effect at Pageant startup. |
+| `-forcepincache` | `-forcepincacheoff` | Enable supplementary PIN caching in Pageant. |
+| `-forgetpinonremoval` | `-forgetpinonremovaloff` | Clear Pageant's cached PINs when a USB token or smart card reader is unplugged. Removing a card from a connected reader does not trigger this. |
+| `-certauthprompting` | `-certauthpromptingoff` | Ask for confirmation before Pageant signs with a certificate or key. |
+| `-x509` | `-x509off` | Attempt X.509v3 certificate authentication with compatible servers. |
+| `-smartcardlogoncertsonly` | `-smartcardlogoncertsonlyoff` | Show only certificates with the Smart Card Logon extended key usage. |
+| `-trustedcertsonly` | `-trustedcertsonlyoff` | Show only certificates with a trusted chain. |
+| `-ignoreexpiredcerts` | `-ignoreexpiredcertsoff` | Hide expired certificates and those that are not yet valid. |
+| `-allowanycert` | `-allowanycertoff` | Bypass all certificate selection filters, including key usage checks. |
 
 ## Special Considerations
+
 ### Certificates
-For PuTTY CAC, a certificate is simply a convenient way to reference a private/public key pair. If you want to use PuTTY CAC to securely log on to your system and do not have access to a Certificate Authority (CA), the certificate can be self-signed. Conversely, PuTTY CAC can be used with managed SSH servers to enforce multifactor authentication. This can be done by ensuring that the OpenSSH authorized_keys file only contains public keys associated with approved authenticators (for example, hardware tokens or managed FIDO devices), either procedurally or by creating an index of all issued certificates and looking them up through OpenSSH directives such as AuthorizedKeysCommand.
+
+By default, PuTTY CAC uses the public key in the certificate for SSH authentication. A self-signed certificate works if the server authorizes that key. Administrators can restrict access to approved keys through `authorized_keys` or an `AuthorizedKeysCommand` that looks up issued keys.
+
+For servers that support [RFC 6187](https://www.rfc-editor.org/rfc/rfc6187.html), enable **Attempt X.509v3 certificate authentication** under **Connection > SSH > Certificate > X509 Options** or use `-x509`. This experimental setting is shared with Pageant and affects the key format copied to the clipboard. If the server does not advertise or accept the certificate format, PuTTY CAC can fall back to the raw SSH public key from the same certificate.
+
 ### Federal Information Processing Standards (FIPS) Compliance
-The code used to interface with the hardware token relies on Microsoft cryptographic libraries, which are governed by system-level FIPS settings (see [Microsoft's website](https://docs.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/system-cryptography-use-fips-compliant-algorithms-for-encryption-hashing-and-signing)). Similarly, the hardware token used for signing authentication challenges is guaranteed to use FIPS-compliant algorithms if the hardware key is FIPS certified; see the hardware token manufacturer's website for more information. PuTTY itself uses proprietary encryption and hashing once the SSH session is established, and this has not undergone evaluation for FIPS compliance or certification.
+
+PuTTY CAC uses [Microsoft's FIPS 140-validated Windows cryptographic modules](https://learn.microsoft.com/en-us/windows/security/security-foundations/certification/fips-140-validation) for certificate-based SSH authentication when the Windows version, provider, and system settings meet the applicable module's security policy. For certificates in the Windows store, PuTTY CAC requests signatures through CryptoAPI or CNG. For PKCS #11 tokens, it uses CNG to hash RSA and ECDSA authentication requests before the token signs them.
+
+Check your hardware token manufacturer's security policy to confirm that the token signs in a FIPS-approved mode. Windows and token validations do not cover [PuTTY's own SSH session encryption and hashing](https://www.chiark.greenend.org.uk/~sgtatham/putty/faq.html#faq-export-cert).
+
 ## Notes On Building PuTTY CAC
+
 ### Prerequisites
-* Visual Studio 2026 with C++ Desktop Application Development
-* WiX Toolset (to build the MSI files)
-* Windows PowerShell (to build the MSI/ZIP/Hash files)
+
+* Visual Studio 2026 with **Desktop development with C++**, CMake tools, a Windows SDK, and MSVC build tools and ATL for x86, x64, and ARM64
+* WiX Toolset v3 (`candle.exe` and `light.exe`) for MSI installers
+* Windows PowerShell for ZIP archives and file hashes
 
 ### Building
-* Execute 'packager\build.cmd' to create build files
-* Visual Studio solution files will be generated under 'build'
+
+For an unsigned local build, run `.\packager\build.cmd --unsigned` from the repository root. Omit `--unsigned` to sign the executables and installers with SignTool and a code-signing certificate.
+
+The script replaces the `build` and `binaries` directories on each run. It generates Visual Studio solutions under `build\<architecture>` and writes Release executables, MSI installers, ZIP archives, and `puttycac-hash.txt` under `binaries`.
 
 ### Dependencies
-* PuTTYImp is used to import existing FIDO resident keys. This links libfido2 statically; libfido2 and its binary dependencies are included in this repository. All other PuTTY executables have no dependencies other than those included within the Windows operating system and its associated SDKs.
+
+PuTTYImp links statically to libfido2 and its dependencies, which are included in this repository. The packaged executables use the static C/C++ runtime.
