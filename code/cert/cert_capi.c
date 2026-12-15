@@ -172,7 +172,8 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 		{
 			// check if legacy csp can create a hash of this type
 			HCRYPTHASH hHash = (ULONG_PTR)NULL;
-			bHashSuccess = CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE;
+			bHashSuccess = cert_capi_key_matches(pCertCtx, hCryptProv, pProviderInfo->dwKeySpec) &&
+				CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE;
 			if (hHash != (ULONG_PTR)NULL) { CryptDestroyHash(hHash); }
 		}
 
@@ -284,7 +285,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 			// CSP implementation
 			HCRYPTHASH hHash = (ULONG_PTR)NULL;
-			if (CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE &&
+			if (cert_capi_key_matches(pCertCtx, hCryptProv, pProviderInfo->dwKeySpec) &&
+				CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE &&
 				CryptHashData(hHash, (LPBYTE)pDataToSign, iDataToSignLen, 0) != FALSE &&
 				CryptSignHash(hHash, pProviderInfo->dwKeySpec, NULL, 0, NULL, &iSig) != FALSE &&
 				CryptSignHash(hHash, pProviderInfo->dwKeySpec, NULL, 0, pSig = snewn(iSig, BYTE), &iSig) != FALSE)
