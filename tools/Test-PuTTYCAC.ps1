@@ -2753,7 +2753,10 @@ try {
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     if (-not $DockerCmd) { throw 'Docker is not installed or not in PATH.' }
 
-    $DockerInfo = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('info', '--format', '{{.OSType}}') -IgnoreExitCode
+    # Check the daemon without waiting for metadata from unrelated CLI plugins.
+    $DockerInfo = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'version', '--format', '{{.Server.Os}}'
+    ) -IgnoreExitCode
     if ($DockerInfo.ExitCode -ne 0) { throw "Docker daemon is not running: $($DockerInfo.StdErr)" }
 
     if (-not (Test-Path -LiteralPath $PkixDockerfile -PathType Leaf)) {
