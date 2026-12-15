@@ -585,6 +585,9 @@ int dlg_listbox_index(dlgcontrol *ctrl, dlgparam *dp);
 bool dlg_listbox_issel(dlgcontrol *ctrl, dlgparam *dp, int index);
 void dlg_listbox_select(dlgcontrol *ctrl, dlgparam *dp, int index);
 void dlg_text_set(dlgcontrol *ctrl, dlgparam *dp, char const *text);
+#ifdef PUTTY_CAC
+void dlg_text_set_wide(dlgcontrol *ctrl, dlgparam *dp, const wchar_t *text);
+#endif
 void dlg_filesel_set(dlgcontrol *ctrl, dlgparam *dp, Filename *fn);
 Filename *dlg_filesel_get(dlgcontrol *ctrl, dlgparam *dp);
 void dlg_fontsel_set(dlgcontrol *ctrl, dlgparam *dp, FontSpec *fn);

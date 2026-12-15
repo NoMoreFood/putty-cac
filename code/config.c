@@ -395,13 +395,9 @@ void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int eve
 
 	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
 	{
-		WCHAR sPathW[MAX_PATH];
-		char sPathA[MAX_PATH];
-		if (cert_portable_get_settings_path(sPathW))
-			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
-		else
-			strcpy(sPathA, "<path unavailable>");
-		dlg_text_set(portd->portable_path_text, dlg, sPathA);
+		WCHAR path[MAX_PATH];
+		dlg_text_set_wide(portd->portable_path_text, dlg,
+			cert_portable_get_settings_path(path) ? path : L"<path unavailable>");
 	}
 
 	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)

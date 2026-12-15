@@ -2353,6 +2353,15 @@ void dlg_text_set(dlgcontrol *ctrl, dlgparam *dp, char const *text)
     SetDlgItemText(dp->hwnd, c->base_id, text);
 }
 
+#ifdef PUTTY_CAC
+void dlg_text_set_wide(dlgcontrol *ctrl, dlgparam *dp, const wchar_t *text)
+{
+    struct winctrl *c = dlg_findbyctrl(dp, ctrl);
+    assert(c && c->ctrl->type == CTRL_TEXT);
+    SetDlgItemTextW(dp->hwnd, c->base_id, text);
+}
+#endif
+
 void dlg_label_change(dlgcontrol *ctrl, dlgparam *dp, char const *text)
 {
     struct winctrl *c = dlg_findbyctrl(dp, ctrl);
