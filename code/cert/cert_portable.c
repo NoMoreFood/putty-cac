@@ -276,7 +276,7 @@ LONG WINAPI cert_portable_RegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD ulOpti
 	return iResult;
 }
 
-LONG WINAPI cert_portable_RegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD Reserved,
+LONG WINAPI cert_portable_RegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, _Reserved_ DWORD Reserved,
 	LPWSTR lpClass, DWORD dwOptions, REGSAM samDesired,
 	const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult, LPDWORD lpdwDisposition)
 {
@@ -290,7 +290,7 @@ LONG WINAPI cert_portable_RegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD Res
 		lpSecurityAttributes, phkResult, lpdwDisposition);
 }
 
-LONG WINAPI cert_portable_RegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved,
+LONG WINAPI cert_portable_RegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, _Reserved_ DWORD Reserved,
 	LPSTR lpClass, DWORD dwOptions, REGSAM samDesired,
 	const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult, LPDWORD lpdwDisposition)
 {

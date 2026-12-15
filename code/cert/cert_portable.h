@@ -17,11 +17,11 @@ LONG WINAPI cert_portable_RegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey,
 LONG WINAPI cert_portable_RegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey,
 	DWORD ulOptions, REGSAM samDesired, PHKEY phkResult);
 LONG WINAPI cert_portable_RegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey,
-	DWORD Reserved, LPSTR lpClass, DWORD dwOptions, REGSAM samDesired,
+	_Reserved_ DWORD Reserved, LPSTR lpClass, DWORD dwOptions, REGSAM samDesired,
 	const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult,
 	LPDWORD lpdwDisposition);
 LONG WINAPI cert_portable_RegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey,
-	DWORD Reserved, LPWSTR lpClass, DWORD dwOptions, REGSAM samDesired,
+	_Reserved_ DWORD Reserved, LPWSTR lpClass, DWORD dwOptions, REGSAM samDesired,
 	const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult,
 	LPDWORD lpdwDisposition);
 LONG WINAPI cert_portable_RegDeleteKeyA(HKEY hKey, LPCSTR lpSubKey);

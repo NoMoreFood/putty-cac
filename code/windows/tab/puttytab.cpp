@@ -2991,6 +2991,7 @@ class App
 
 App *App::current_ = nullptr;
 
+_Use_decl_annotations_
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int showCommand)
 {
     App app(instance);
