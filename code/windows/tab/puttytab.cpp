@@ -2092,10 +2092,12 @@ class App
 
     void SyncScrollbar()
     {
+        if (!scrollbar_) return;
+
         // Place a host-owned themed scrollbar beside the clipped PuTTY terminal page.
         Session *session = CurrentSession();
         SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS};
-        bool visible = scrollbar_ && session && session->attached && session->hasScrollbar &&
+        bool visible = session && session->attached && session->hasScrollbar &&
             IsSessionTerminal(*session) && IsWindowVisible(session->terminal) &&
             GetScrollInfo(session->terminal, SB_VERT, &scroll);
         // A lost capture or a different session ends tracking even if SB_ENDSCROLL never arrives.
@@ -2107,7 +2109,7 @@ class App
         }
         if (!visible)
         {
-            if (scrollbar_ && IsWindowVisible(scrollbar_)) ShowWindow(scrollbar_, SW_HIDE);
+            if (IsWindowVisible(scrollbar_)) ShowWindow(scrollbar_, SW_HIDE);
             return;
         }
 
@@ -2597,7 +2599,7 @@ class App
             if (index + 1 < sessions_.size()) action(IDM_SESSION_MOVE_RIGHT, L"Move Tab R&ight\tCtrl+Shift+PgDn");
         }
 
-        if (menu == sessionMenu_ && terminal)
+        if (menu == sessionMenu_ && session && terminal)
         {
             separator();
             action(IDM_SESSION_COPY, L"&Copy");
