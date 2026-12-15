@@ -2527,6 +2527,7 @@ function Test-RegistryFlags {
         ForcePinCaching         = @{ On = '-forcepincache';           Off = '-forcepincacheoff' }
         ForgetPinOnRemoval      = @{ On = '-forgetpinonremoval';      Off = '-forgetpinonremovaloff' }
         CertAuthPrompting       = @{ On = '-certauthprompting';       Off = '-certauthpromptingoff' }
+        AuthX509                = @{ On = '-x509';                    Off = '-x509off' }
         SmartCardLogonCertsOnly = @{ On = '-smartcardlogoncertsonly'; Off = '-smartcardlogoncertsonlyoff' }
         TrustedCertsOnly        = @{ On = '-trustedcertsonly';        Off = '-trustedcertsonlyoff' }
         IgnoreExpiredCerts      = @{ On = '-ignoreexpiredcerts';      Off = '-ignoreexpiredcertsoff' }

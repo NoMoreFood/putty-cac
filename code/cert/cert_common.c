@@ -673,55 +673,24 @@ void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin)
 	PinCacheList = hItem;
 }
 
-VOID cert_registry_setting_set(LPCSTR sSetting, CERT_SETCMD iCommand)
+static BOOL cert_registry_setting(LPCSTR setting, CERT_SETCMD command)
 {
-	const DWORD iSetting = (iCommand == CERT_SET) ? TRUE : FALSE;
-	RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting, REG_DWORD, &iSetting, sizeof(DWORD));
-}
-
-BOOL cert_registry_setting_load(LPCSTR sSetting, DWORD iDefault, CERT_SETCMD bPolicy)
-{
-	DWORD iSetting = 0;
-	DWORD iSettingSize = sizeof(iSetting);
-	if (RegGetValue(HKEY_LOCAL_MACHINE, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_DWORD, NULL, &iSetting, &iSettingSize) == ERROR_SUCCESS)
+	if (command == CERT_SET || command == CERT_UNSET)
 	{
-		if (bPolicy == CERT_ENFORCED) return TRUE;
-		return iSetting;
+		DWORD enabled = command == CERT_SET;
+		RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, setting, REG_DWORD, &enabled, sizeof(enabled));
 	}
-	if (bPolicy == CERT_ENFORCED) return FALSE;
 
-	if (RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_DWORD, NULL, &iSetting, &iSettingSize) == ERROR_SUCCESS)
-	{
-		return iSetting != 0;
-	}
-	return iDefault;
-}
+	// Machine policy takes precedence over the user's preference.
+	DWORD value = 0, size = sizeof(value);
+	BOOL hasPolicy = RegGetValue(HKEY_LOCAL_MACHINE, PUTTY_REG_POS, setting,
+		RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS;
+	if (command == CERT_ENFORCED) return hasPolicy;
+	if (hasPolicy) return value != 0;
 
-static BOOL cert_registry_setting(LPCSTR sSetting, CERT_SETCMD iCommand)
-{
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
-}
-
-VOID cert_registry_setting_set_str(LPCSTR sSetting, LPCSTR sValue)
-{
-	RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting, REG_SZ, sValue, strlen(sValue) + 1);
-}
-
-LPCSTR cert_registry_setting_load_str(LPCSTR sSetting, LPCSTR sDefault)
-{
-	LPCSTR sReturn = NULL;
-	DWORD iReturnSize = 0;
-	if (RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_SZ, NULL, NULL, &iReturnSize) == ERROR_SUCCESS &&
-		RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-			RRF_RT_REG_SZ, NULL, (sReturn = malloc(iReturnSize)), &iReturnSize) == ERROR_SUCCESS)
-	{
-		return sReturn;
-	}
-	else return _strdup(sDefault);
+	size = sizeof(value);
+	return RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, setting,
+		RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS && value != 0;
 }
 
 BOOL cert_trusted_certs_only(CERT_SETCMD iCommand)
@@ -791,65 +760,40 @@ DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand))
 	return flags;
 }
 
-LPCSTR cert_ignore_cert_name(LPCSTR sValue)
-{
-	const LPSTR sSetting = "IgnoreCertName";
-	if (sValue != NULL) cert_registry_setting_set_str(sSetting, sValue);
-	return cert_registry_setting_load_str(sSetting, "");
-}
-
 BOOL cert_cmdline_parse(LPCSTR sCommand)
 {
-	if (!strcmp(sCommand, "-autoload") || !strcmp(sCommand, "-autoloadoff"))
-	{
-		cert_auto_load_certs((!strcmp(sCommand, "-autoload")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-savecertlist") || !strcmp(sCommand, "-savecertlistoff"))
-	{
-		cert_save_cert_list_enabled((!strcmp(sCommand, "-savecertlist")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-forcepincache") || !strcmp(sCommand, "-forcepincacheoff"))
-	{
-		cert_cache_enabled((!strcmp(sCommand, "-forcepincache")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-forgetpinonremoval") || !strcmp(sCommand, "-forgetpinonremovaloff"))
-	{
-		cert_forget_pin_on_removal((!strcmp(sCommand, "-forgetpinonremoval")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-certauthprompting") || !strcmp(sCommand, "-certauthpromptingoff"))
-	{
-		cert_auth_prompting((!strcmp(sCommand, "-certauthprompting")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-smartcardlogoncertsonly") || !strcmp(sCommand, "-smartcardlogoncertsonlyoff"))
-	{
-		cert_smartcard_certs_only((!strcmp(sCommand, "-smartcardlogoncertsonly")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-trustedcertsonly") || !strcmp(sCommand, "-trustedcertsonlyoff"))
-	{
-		cert_trusted_certs_only((!strcmp(sCommand, "-trustedcertsonly")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-ignoreexpiredcerts") || !strcmp(sCommand, "-ignoreexpiredcertsoff"))
-	{
-		cert_ignore_expired_certs((!strcmp(sCommand, "-ignoreexpiredcerts")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-allowanycert") || !strcmp(sCommand, "-allowanycertoff"))
-	{
-		cert_allow_any_cert((!strcmp(sCommand, "-allowanycert")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-x509") || !strcmp(sCommand, "-x509off"))
-	{
-		cert_auth_x509_enabled((!strcmp(sCommand, "-x509")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-providerkeysfirst") || !strcmp(sCommand, "-providerkeysfirstoff"))
-	{
-		cert_provider_keys_first((!strcmp(sCommand, "-providerkeysfirst")) ? CERT_SET : CERT_UNSET);
-	}
-	else
-	{
-		return FALSE;
-	}
+	static const struct {
+		LPCSTR option;
+		BOOL (*setting)(CERT_SETCMD);
+	} options[] = {
+		{ "-autoload", cert_auto_load_certs },
+		{ "-savecertlist", cert_save_cert_list_enabled },
+		{ "-forcepincache", cert_cache_enabled },
+		{ "-forgetpinonremoval", cert_forget_pin_on_removal },
+		{ "-certauthprompting", cert_auth_prompting },
+		{ "-smartcardlogoncertsonly", cert_smartcard_certs_only },
+		{ "-trustedcertsonly", cert_trusted_certs_only },
+		{ "-ignoreexpiredcerts", cert_ignore_expired_certs },
+		{ "-allowanycert", cert_allow_any_cert },
+		{ "-x509", cert_auth_x509_enabled },
+		{ "-providerkeysfirst", cert_provider_keys_first },
+	};
 
-	return TRUE;
+	// Only an exact option or its "off" form changes persistent settings.
+	for (size_t i = 0; i < _countof(options); i++)
+	{
+		if (!strstartswith(sCommand, options[i].option)) continue;
+
+		LPCSTR suffix = sCommand + strlen(options[i].option);
+		if (!*suffix)
+			options[i].setting(CERT_SET);
+		else if (!strcmp(suffix, "off"))
+			options[i].setting(CERT_UNSET);
+		else
+			continue;
+		return TRUE;
+	}
+	return FALSE;
 }
 
 #endif // PUTTY_CAC
