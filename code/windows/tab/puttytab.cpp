@@ -492,14 +492,14 @@ class App
         connectBarVisible_ = ReadBooleanSetting(ConnectBarVisibleSetting, true);
 
         // Resolve the sibling PuTTY executable and initialise host integration state.
-        wchar_t modulePath[32768]{};
-        DWORD length = GetModuleFileNameW(nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
-        if (!length || length == std::size(modulePath))
+        std::wstring executable(32768, L'\0');
+        DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        if (!length || length == executable.size())
         {
             MessageBoxW(nullptr, L"Unable to locate puttytab.exe.", WindowTitle, MB_OK | MB_ICONERROR);
             return false;
         }
-        std::wstring executable(modulePath, length);
+        executable.resize(length);
         size_t separator = executable.find_last_of(L"\\/");
         puttyPath_ = executable.substr(0, separator + 1) + L"putty.exe";
 
@@ -1624,10 +1624,11 @@ class App
             UniqueHandle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId));
             if (!process) continue;
 
-            wchar_t imagePath[32768]{};
-            DWORD length = static_cast<DWORD>(std::size(imagePath));
-            if (!QueryFullProcessImageNameW(process.get(), 0, imagePath, &length) ||
-                _wcsicmp(imagePath, puttyPath_.c_str()) != 0)
+            // Only the sibling executable can match, including the terminating null.
+            std::wstring imagePath(puttyPath_.size() + 1, L'\0');
+            DWORD length = static_cast<DWORD>(imagePath.size());
+            if (!QueryFullProcessImageNameW(process.get(), 0, imagePath.data(), &length) ||
+                _wcsicmp(imagePath.c_str(), puttyPath_.c_str()) != 0)
                 continue;
 
             AddSession(processId, std::move(process));
