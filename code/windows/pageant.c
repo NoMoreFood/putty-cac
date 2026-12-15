@@ -616,6 +616,57 @@ static void keylist_sync_x509(void)
     SendMessage(list, LB_SETCARETINDEX, caret, FALSE);
     SendMessage(list, LB_SETTOPINDEX, top, 0);
 }
+
+static void copy_selected_keys(HWND hwnd, bool copy_keys)
+{
+    keylist_sync_x509();
+    bool include_subject = GetKeyState(VK_SHIFT) >= 0;
+    HWND list = GetDlgItem(hwnd, IDC_KEYLIST_LISTBOX);
+    int count = SendMessage(list, LB_GETSELCOUNT, 0, 0);
+    if (count <= 0)
+        return;
+
+    int *selected = snewn(count, int);
+    count = SendMessage(list, LB_GETSELITEMS, count, (LPARAM)selected);
+
+    // Separate public keys by lines and provider selectors by spaces.
+    const WCHAR *separator = copy_keys ? L"\r\n" : L" ";
+    size_t separator_bytes = wcslen(separator) * sizeof(WCHAR);
+    strbuf *text = strbuf_new();
+    int first_ssh2 = pageant_count_ssh1_keys();
+    for (int i = 0; i < count; i++) {
+        int index = selected[i] - first_ssh2;
+        if (index < 0)
+            continue;
+
+        const char *selector = NULL;
+        if (pageant_nth_ssh2_is_provider(index))
+            selector = pageant_nth_ssh2_comment(index);
+
+        char *public_key = NULL;
+        const char *line = selector;
+        if (copy_keys) {
+            public_key = pageant_nth_ssh2_string(index, include_subject);
+            line = public_key;
+        }
+        if (!line)
+            continue;
+
+        if (text->len)
+            put_data(text, separator, separator_bytes);
+        int codepage = cert_is_fidopath(selector) ? CP_UTF8 : CP_ACP;
+        put_mb_to_wc(text, codepage, line, strlen(line));
+        sfree(public_key);
+    }
+    sfree(selected);
+
+    // Preserve the clipboard if no selected key can be copied.
+    if (text->len) {
+        put_uint16(text, 0);
+        cert_copy_to_clipboard(hwnd, (const WCHAR *)text->s);
+    }
+    strbuf_free(text);
+}
 #endif
 
 /*
@@ -994,60 +1045,10 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
           case IDC_KEYLIST_ADD_FIDO:
             prompt_add_provider(IDEN_FIDO);
             return 0;
-		case IDC_KEYLIST_CLIP_KEY: /* copy key to clipboard */
-        case IDC_KEYLIST_CLIP_THUMB: /* copy thumbprint to clipboard */
-		{
-            BOOL clipkey = LOWORD(wParam) == IDC_KEYLIST_CLIP_KEY;
-			keylist_sync_x509();
-			bool include_subject = GetKeyState(VK_SHIFT) >= 0;
-			int numSelected = SendDlgItemMessage(hwnd, IDC_KEYLIST_LISTBOX, LB_GETSELCOUNT, 0, 0);
-			if (numSelected == 0) return 0;
-
-			/* fetch all items selected in the list */
-			int * selectedArray = snewn(numSelected, int);
-			SendDlgItemMessage(hwnd, IDC_KEYLIST_LISTBOX, LB_GETSELITEMS, numSelected, (WPARAM)selectedArray);
-
-			/* enumerate each selected item */
-			LPSTR szClipString = dupstr("");
-			int rCount = pageant_count_ssh1_keys();
-			for (int iSelected = 0; iSelected < numSelected; iSelected++)
-			{
-				if (selectedArray[iSelected] < rCount)
-					continue;
-
-				int ssh2Index = selectedArray[iSelected] - rCount;
-				/* get the comment from the key */
-				char * comment = pageant_nth_ssh2_comment(ssh2Index);
-				bool provider_backed = pageant_nth_ssh2_is_provider(ssh2Index);
-                
-				// handle request for the key format
-				LPSTR szClipStringAddon = NULL;
-				if (clipkey)
-					szClipStringAddon = pageant_nth_ssh2_string(ssh2Index, include_subject);
-
-				// handle request for the comment
-				else if (provider_backed && comment && cert_is_certpath(comment))
-					szClipStringAddon = dupstr(comment);
-
-				// no valid string to append; ignore
-				if (szClipStringAddon == NULL) continue;
-
-				/* add to cumulative key string */
-				LPCSTR szSeperator = (clipkey) ? "\n" : " ";
-				LPSTR szClipStringNew = dupcat(szClipString, (strlen(szClipString) > 0) ? szSeperator : "",
-					szClipStringAddon);
-
-				/* cleanup and replace string */
-				sfree(szClipStringAddon);
-				sfree(szClipString);
-				szClipString = szClipStringNew;
-			}
-			sfree(selectedArray);
-			
-			cert_copy_to_clipboard(hwnd, szClipString);
-			sfree(szClipString);
-		  }
-		  return 0;
+          case IDC_KEYLIST_CLIP_KEY:
+          case IDC_KEYLIST_CLIP_THUMB:
+            copy_selected_keys(hwnd, LOWORD(wParam) == IDC_KEYLIST_CLIP_KEY);
+            return 0;
 #endif // PUTTY_CAC
           case IDC_KEYLIST_ADDKEY:
           case IDC_KEYLIST_ADDKEY_ENC:

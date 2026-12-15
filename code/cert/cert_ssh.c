@@ -917,48 +917,32 @@ struct ssh2_userkey* cert_load_key(LPCSTR szCert)
 
 LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject)
 {
-	// sanity check
-	if (szCert == NULL)
+	// Use the same certificate snapshot for the public key, selector and optional subject.
+	PCERT_CONTEXT cert = NULL;
+	HCERTSTORE store = NULL;
+	if (!cert_load_cert(szCert, &cert, &store)) return NULL;
+
+	BOOL useX509 = cert_auth_x509_enabled(CERT_QUERY);
+	struct ssh2_userkey *key = cert_get_ssh_userkey(szCert, cert, store, useX509);
+	if (key && bIncludeSubject)
 	{
-		return NULL;
+		char *name = cert_is_fidopath(szCert) ? dupstr(IDEN_SPLIT(szCert)) : cert_subject_name(cert, TRUE);
+		if (name)
+		{
+			sfree(key->comment);
+			key->comment = dupcat(szCert, " ", name);
+			sfree(name);
+		}
 	}
+	CertFreeCertificateContext(cert);
+	if (store) CertCloseStore(store, 0);
+	if (!key) return NULL;
 
-	// load certificate context
-	PCERT_CONTEXT pCertContext = NULL;
-	HCERTSTORE hCertStore = NULL;
-	if (cert_load_cert(szCert, &pCertContext, &hCertStore) == FALSE) return NULL;
-
-	// obtain the key and destroy the comment since we are going to customize it
-	struct ssh2_userkey* pUserKey = cert_get_ssh_userkey(
-		szCert, pCertContext, hCertStore,
-		cert_auth_x509_enabled(CERT_QUERY));
-	if (pUserKey == NULL)
-	{
-		CertFreeCertificateContext(pCertContext);
-		if (hCertStore != NULL) CertCloseStore(hCertStore, 0);
-		return NULL;
-	}
-	sfree(pUserKey->comment);
-	pUserKey->comment = "";
-
-	// fetch the elements of the string
-	LPSTR szKey = ssh2_pubkey_openssh_str(pUserKey);
-	LPSTR szName = bIncludeSubject ? cert_subject_string(szCert) : NULL;
-	LPSTR szHash = cert_get_cert_thumbprint(cert_iden(szCert), pCertContext);
-
-	// append the ssh string, identifier:thumbprint, and optional certificate subject
-	LPSTR szKeyWithComment = szName != NULL ?
-		dupprintf("%s %s %s", szKey, szHash, szName) : dupprintf("%s %s", szKey, szHash);
-
-	// clean and return
-	pUserKey->key->vt->freekey(pUserKey->key);
-	sfree(pUserKey);
-	sfree(szKey);
-	sfree(szName);
-	sfree(szHash);
-	CertFreeCertificateContext(pCertContext);
-	if (hCertStore != NULL) CertCloseStore(hCertStore, 0);
-	return szKeyWithComment;
+	char *result = ssh2_pubkey_openssh_str(key);
+	ssh_key_free(key->key);
+	sfree(key->comment);
+	sfree(key);
+	return result;
 }
 
 static void cert_free_loaded_userkey(struct ssh2_userkey* userkey, const ssh_keyalg* actual_vt)

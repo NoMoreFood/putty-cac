@@ -121,7 +121,7 @@ EXTERN BOOL cert_sign_for_keyalg(LPCSTR szCert,
 EXTERN VOID cert_set_busy_cursor(HWND hWnd, BOOL bBusy);
 EXTERN VOID cert_set_parent_hwnd(HWND hWnd);
 EXTERN HWND cert_get_parent_hwnd(VOID);
-EXTERN void cert_copy_to_clipboard(HWND hwnd, const char *text);
+EXTERN void cert_copy_to_clipboard(HWND hwnd, const wchar_t *text);
 EXTERN LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject);
 EXTERN LPSTR cert_subject_name(PCCERT_CONTEXT cert, BOOL reverse);
 EXTERN LPSTR cert_subject_string(LPCSTR szCert);
@@ -179,6 +179,5 @@ EXTERN LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL bH
 #define cert_is_pkcspath(p) (p != NULL && _strnicmp((LPSTR) p, IDEN_PKCS, IDEN_PKCS_SIZE) == 0)
 #define cert_is_fidopath(p) (p != NULL && _strnicmp((LPSTR) p, IDEN_FIDO, IDEN_FIDO_SIZE) == 0)
 #define cert_is_certpath(p) (p != NULL && (cert_is_capipath(p) || cert_is_pkcspath(p) || cert_is_fidopath(p)))
-#define cert_iden(p) (cert_is_capipath(p) ? IDEN_CAPI : (cert_is_pkcspath(p) ? IDEN_PKCS : (cert_is_fidopath(p) ? IDEN_FIDO : "")))
 
 #endif /* PUTTY_CAC */

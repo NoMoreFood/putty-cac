@@ -323,17 +323,17 @@ BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 	return (iResponse == IDYES);
 }
 
-void cert_copy_to_clipboard(HWND hwnd, const char *text)
+void cert_copy_to_clipboard(HWND hwnd, const wchar_t *text)
 {
-	size_t size = strlen(text) + 1;
+	size_t size = (wcslen(text) + 1) * sizeof(wchar_t);
 	HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
 	if (!mem) return;
-	char *copy = GlobalLock(mem);
+	void *copy = GlobalLock(mem);
 	if (copy) {
 		memcpy(copy, text, size);
 		GlobalUnlock(mem);
 		if (OpenClipboard(hwnd)) {
-			if (EmptyClipboard() && SetClipboardData(CF_TEXT, mem))
+			if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem))
 				mem = NULL; /* The clipboard owns the allocation. */
 			CloseClipboard();
 		}

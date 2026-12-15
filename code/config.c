@@ -24,61 +24,75 @@ void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 	Conf* conf = (Conf*)data;
 	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
 
-	// use the clear button initialization to prepopulate the thumbprint field
-	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
+	// Apply the selection once and use the same label when reloading a saved session.
+	const char *selector = conf_get_str(conf, CONF_cert_fingerprint);
+	if (event == EVENT_ACTION)
 	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		if (cert_is_certpath(szCert))
+		if (ctrl == certd->cert_copy_clipboard_button)
 		{
-			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+			bool includeSubject = GetKeyState(VK_SHIFT) >= 0;
+			char *key = cert_key_string(selector, includeSubject);
+			if (!key) return;
+
+			int codepage = cert_is_fidopath(selector) ? CP_UTF8 : CP_ACP;
+			WCHAR *text = dup_mb_to_wc(codepage, key);
+			cert_copy_to_clipboard(dlg->hwnd, text);
+			sfree(text);
+			sfree(key);
+			return;
 		}
-	}
-
-	// handle copy clipboard button press
-	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
-		if (szKeyString == NULL) return;
-		cert_copy_to_clipboard(dlg->hwnd, szKeyString);
-		sfree(szKeyString);
-	}
-
-	// handle view clipboard button press
-	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		cert_display_cert(szCert, NULL);
-	}
-
-	// handle certificate clear button press
-	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
-	{
-		dlg_text_set(certd->cert_thumbprint_text, dlg, "<no certificate / key selected>");
-		conf_set_str(conf, CONF_cert_fingerprint, "");
-		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
-	}
-
-	// handle certificate set button press
-	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
-		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
-		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
-	if (szProvider != NULL && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(szProvider, FALSE, NULL);
-		if (szCert == NULL) return;
-		conf_set_str(conf, CONF_cert_fingerprint, szCert);
-		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
-		if (ctrl == certd->cert_set_pkcs_button)
+		if (ctrl == certd->cert_view_button)
 		{
-			char* equals = strrchr(szCert, '=');
-			if (equals != NULL) *equals = '\0';
+			cert_display_cert(selector, dlg->hwnd);
+			return;
 		}
-		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		sfree(szCert);
+
+		// Only the Clear button removes the selection without prompting.
+		const char *provider = NULL;
+		if (ctrl == certd->cert_set_capi_button)
+			provider = IDEN_CAPI;
+		else if (ctrl == certd->cert_set_pkcs_button)
+			provider = IDEN_PKCS;
+		else if (ctrl == certd->cert_set_fido_button)
+			provider = IDEN_FIDO;
+		else if (ctrl != certd->cert_clear_button)
+			return;
+
+		// Cancellation leaves the active key and authentication preference unchanged.
+		char *selected = NULL;
+		if (provider)
+		{
+			selected = cert_prompt(provider, FALSE, NULL);
+			if (!selected) return;
+		}
+
+		bool enableAuth = selected != NULL;
+		conf_set_str(conf, CONF_cert_fingerprint, selected ? selected : "");
+		conf_set_bool(conf, CONF_cert_attempt_auth, enableAuth);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, enableAuth);
+		sfree(selected);
+		selector = conf_get_str(conf, CONF_cert_fingerprint);
 	}
+	else if (event != EVENT_REFRESH || ctrl != certd->cert_clear_button)
+		return;
+
+	// Show the thumbprint without the PKCS library path, which may itself contain '='.
+	if (cert_is_pkcspath(selector))
+	{
+		char *label = dupprintf("%.*s", (int)strcspn(selector, "="), selector);
+		dlg_text_set(certd->cert_thumbprint_text, dlg, label);
+		sfree(label);
+	}
+	else if (cert_is_fidopath(selector))
+	{
+		WCHAR *label = decode_utf8_to_wide_string(selector);
+		dlg_text_set_wide(certd->cert_thumbprint_text, dlg, label);
+		sfree(label);
+	}
+	else if (cert_is_capipath(selector))
+		dlg_text_set(certd->cert_thumbprint_text, dlg, selector);
+	else
+		dlg_text_set(certd->cert_thumbprint_text, dlg, "<no key or certificate selected>");
 }
 
 struct fido_data {
