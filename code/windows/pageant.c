@@ -97,22 +97,46 @@ static int initial_menuitems_count;
 #define IDM_TRUSTED  0x01A0
 #define IDM_PINFORGET 0x01B0
 
-static char *load_remembered_providers(void)
+static WCHAR *load_remembered_providers(void)
 {
     DWORD size = 0;
-    LSTATUS status = RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
+    LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, L"" PUTTY_REG_POS, L"SaveCertList",
                                   RRF_RT_REG_MULTI_SZ, NULL, NULL, &size);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
-        return dupstr("");
-    if (status != ERROR_SUCCESS || size > SIZE_MAX - 2)
+        return dupwcs(L"");
+    if (status != ERROR_SUCCESS || size % sizeof(WCHAR) || size > SIZE_MAX - 2 * sizeof(WCHAR))
         return NULL;
-    char *list = snewn((size_t)size + 2, char);
-    memset(list + size, 0, 2);
-    if (RegGetValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
-                     RRF_RT_REG_MULTI_SZ, NULL, list, &size) == ERROR_SUCCESS)
-        return list;
-    sfree(list);
-    return NULL;
+
+    // Terminate the actual value even if the list shrinks between reads.
+    WCHAR *list = snewn(size / sizeof(WCHAR) + 2, WCHAR);
+    status = RegGetValueW(HKEY_CURRENT_USER, L"" PUTTY_REG_POS, L"SaveCertList",
+                          RRF_RT_REG_MULTI_SZ, NULL, list, &size);
+    if (status != ERROR_SUCCESS || size % sizeof(WCHAR)) {
+        sfree(list);
+        return NULL;
+    }
+
+    size_t chars = size / sizeof(WCHAR);
+    list[chars] = L'\0';
+    list[chars + 1] = L'\0';
+    return list;
+}
+
+static void save_provider_list(strbuf *list)
+{
+    // Each entry includes its terminator. An empty REG_MULTI_SZ still needs two nulls.
+    if (!list->len)
+        put_uint16(list, 0);
+    put_uint16(list, 0);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"" PUTTY_REG_POS, L"SaveCertList", REG_MULTI_SZ, list->s, list->len);
+    strbuf_free(list);
+}
+
+static void append_provider(strbuf *list, const char *selector)
+{
+    if (!selector || !*selector) return;
+    int codepage = cert_is_fidopath(selector) ? CP_UTF8 : CP_ACP;
+    put_mb_to_wc(list, codepage, selector, strlen(selector) + 1);
 }
 
 void pageant_remember_provider(const char *selector, bool add)
@@ -124,28 +148,66 @@ void pageant_remember_provider(const char *selector, bool add)
         return;
     }
 
-    char *list = load_remembered_providers();
+    WCHAR *list = load_remembered_providers();
     if (!list)
         return;
+    Filename *entry = filename_from_str(selector);
     strbuf *updated = strbuf_new();
     bool present = false;
-    for (const char *p = list; *p; p += strlen(p) + 1) {
-        if (!strcmp(selector, p))
+
+    // Copy the other entries and remember whether the requested selector was present.
+    for (const WCHAR *p = list; *p; p += wcslen(p) + 1) {
+        if (!wcscmp(filename_to_wstr(entry), p))
             present = true;
         else
-            put_asciz(updated, p);
+            put_data(updated, p, (wcslen(p) + 1) * sizeof(WCHAR));
     }
-    if (add != present) {
-        if (add)
-            put_asciz(updated, selector);
-        if (!updated->len)
-            put_byte(updated, 0);
-        put_byte(updated, 0);
-        RegSetKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList",
-                        REG_MULTI_SZ, updated->s, updated->len);
-    }
-    strbuf_free(updated);
+    filename_free(entry);
     sfree(list);
+
+    if (present == add) {
+        strbuf_free(updated);
+        return;
+    }
+    if (add)
+        append_provider(updated, selector);
+    save_provider_list(updated);
+}
+
+static void add_provider(Filename *file)
+{
+    char *error = NULL;
+    pageant_add_keyfile(file, NULL, &error, false);
+    sfree(error);
+    filename_free(file);
+}
+
+static void prompt_add_provider(const char *prefix)
+{
+    char *selector = cert_prompt(prefix, FALSE, NULL);
+    if (!selector) return;
+    add_provider(filename_from_str(selector));
+    sfree(selector);
+    keylist_update();
+}
+
+static void autoload_providers(void)
+{
+    char **selectors = NULL;
+    int count = cert_all_certs(&selectors);
+    for (int i = 0; i < count; i++) {
+        add_provider(filename_from_str(selectors[i]));
+        sfree(selectors[i]);
+    }
+    sfree(selectors);
+}
+
+static BOOL toggle_provider_setting(unsigned id, BOOL (*setting)(CERT_SETCMD))
+{
+    CERT_SETCMD command = setting(CERT_QUERY) ? CERT_UNSET : CERT_SET;
+    BOOL enabled = setting(command);
+    CheckMenuItem(systray_menu, id, enabled ? MF_CHECKED : MF_UNCHECKED);
+    return enabled;
 }
 #endif // PUTTY_CAC
 
@@ -880,24 +942,15 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
 			  }
 		  }
 		  return 0;
-		  case IDC_KEYLIST_ADD_PKCS: /* add pkcs key */
-		  case IDC_KEYLIST_ADD_CAPI: /* add capi key */
-          case IDC_KEYLIST_ADD_FIDO: /* add fido key */
-		  {
-			  char * szCert = cert_prompt(
-                  (LOWORD(wParam) == IDC_KEYLIST_ADD_CAPI) ? IDEN_CAPI :
-                  (LOWORD(wParam) == IDC_KEYLIST_ADD_PKCS) ? IDEN_PKCS :
-                  (LOWORD(wParam) == IDC_KEYLIST_ADD_FIDO) ? IDEN_FIDO : 0, FALSE, NULL);
-			  if (szCert == NULL) return 0;
-			  Filename *fn = filename_from_str(szCert);
-			  char *err = NULL;
-			  pageant_add_keyfile(fn, NULL, &err, false);
-			  keylist_update();
-			  filename_free(fn);
-			  sfree(szCert);
-			  sfree(err);
-		}
-		return 0;
+          case IDC_KEYLIST_ADD_CAPI:
+            prompt_add_provider(IDEN_CAPI);
+            return 0;
+          case IDC_KEYLIST_ADD_PKCS:
+            prompt_add_provider(IDEN_PKCS);
+            return 0;
+          case IDC_KEYLIST_ADD_FIDO:
+            prompt_add_provider(IDEN_FIDO);
+            return 0;
 		case IDC_KEYLIST_CLIP_KEY: /* copy key to clipboard */
         case IDC_KEYLIST_CLIP_THUMB: /* copy thumbprint to clipboard */
 		{
@@ -1590,105 +1643,51 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
             prompt_add_keyfile(command == IDM_ADDKEY_ENCRYPTED);
             break;
 #ifdef PUTTY_CAC
-	  case IDM_ADDCAPI:
-      case IDM_ADDPKCS:
-      case IDM_ADDFIDO: {
-          char* szCert = cert_prompt(
-              ((wParam & ~0xF) == IDM_ADDCAPI) ? IDEN_CAPI :
-              ((wParam & ~0xF) == IDM_ADDPKCS) ? IDEN_PKCS :
-              ((wParam & ~0xF) == IDM_ADDFIDO) ? IDEN_FIDO : NULL, FALSE, NULL);
-          if (szCert == NULL) break;
-          Filename* fn = filename_from_str(szCert);
-          char* err = NULL;
-          pageant_add_keyfile(fn, NULL, &err, false);
-          keylist_update();
-          filename_free(fn);
-          free(szCert);
-          sfree(err);
-      } break;
-	  case IDM_AUTOCERT: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_AUTOCERT, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_AUTOCERT, iNewState);
-		  DWORD AutoloadOn = FALSE;
-		  if (iNewState == MF_CHECKED) {
-			  LPSTR * pszCert = NULL;
-			  int iNumCert = cert_all_certs(&pszCert);
-			  for (int iCert = 0; iCert < iNumCert; iCert++)
-			  {
-				  LPSTR szErr;
-				  Filename * oFile = filename_from_str(pszCert[iCert]);
-				  pageant_add_keyfile(oFile, NULL, &szErr, false);
-				  filename_free(oFile);
-				  sfree(pszCert[iCert]);
-			  }
-			  sfree(pszCert);
-
-			  AutoloadOn = TRUE;
-		  }
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "AutoloadCerts", REG_DWORD, &AutoloadOn, sizeof(DWORD));
-	  } break;
-	  case IDM_SAVELIST: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_SAVELIST, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_SAVELIST, iNewState);
-		  DWORD SaveCertListEnabled = (iNewState == MF_CHECKED);
-		  cert_save_cert_list_enabled(SaveCertListEnabled ? CERT_SET : CERT_UNSET);
-          if (SaveCertListEnabled) {
-              strbuf *list = strbuf_new();
-              for (int i = 0; i < pageant_count_ssh2_keys(); i++)
-                  if (pageant_nth_ssh2_is_provider(i))
-                      put_asciz(list, pageant_nth_ssh2_comment(i));
-              if (!list->len) put_byte(list, 0);
-              put_byte(list, 0);
-              RegSetKeyValueA(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertList", REG_MULTI_SZ, list->s, list->len);
-              strbuf_free(list);
-          }
-	  } break;
-	  case IDM_PINCACHE: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_PINCACHE, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_PINCACHE, iNewState);
-		  DWORD ForcePinCaching = (iNewState == MF_CHECKED);
-		  cert_cache_enabled(ForcePinCaching ? CERT_SET : CERT_UNSET);
-	  } break;
-	  case IDM_PINFORGET: {
-		  BOOL bEnabled = cert_forget_pin_on_removal(cert_forget_pin_on_removal(CERT_QUERY) ? CERT_UNSET : CERT_SET);
-		  CheckMenuItem(systray_menu, IDM_PINFORGET, bEnabled ? MF_CHECKED : MF_UNCHECKED);
-	  } break;
-	  case IDM_X509AUTH: {
-		  BOOL bEnabled = cert_auth_x509_enabled(cert_auth_x509_enabled(CERT_QUERY) ? CERT_UNSET : CERT_SET);
-		  CheckMenuItem(systray_menu, IDM_X509AUTH, bEnabled ? MF_CHECKED : MF_UNCHECKED);
-		  keylist_sync_x509();
-	  } break;
-	  case IDM_CERTAUTH: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_CERTAUTH, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_CERTAUTH, iNewState);
-		  DWORD CertAuthPrompting = (iNewState == MF_CHECKED);
-		  cert_auth_prompting(CertAuthPrompting ? CERT_SET : CERT_UNSET);
-	  } break;
-	  case IDM_SCONLY: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_SCONLY, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_SCONLY, iNewState);
-		  DWORD SmartCardLogonCertsOnly = (iNewState == MF_CHECKED);
-		  cert_smartcard_certs_only(SmartCardLogonCertsOnly ? CERT_SET : CERT_UNSET);
-	  } break;
-      case IDM_TRUSTED: {
-          DWORD iItem = CheckMenuItem(systray_menu, IDM_TRUSTED, MF_CHECKED);
-          DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-          CheckMenuItem(systray_menu, IDM_TRUSTED, iNewState);
-          DWORD TrustedCertsOnly = (iNewState == MF_CHECKED);
-          cert_trusted_certs_only(TrustedCertsOnly ? CERT_SET : CERT_UNSET);
-      } break;
-	  case IDM_NOEXPR: {
-		  DWORD iItem = CheckMenuItem(systray_menu, IDM_NOEXPR, MF_CHECKED);
-		  DWORD iNewState = (iItem == MF_CHECKED) ? MF_UNCHECKED : MF_CHECKED;
-		  CheckMenuItem(systray_menu, IDM_NOEXPR, iNewState);
-		  DWORD IgnoreExpiredCerts = (iNewState == MF_CHECKED);
-		  cert_ignore_expired_certs(IgnoreExpiredCerts ? CERT_SET : CERT_UNSET);
-	  } break;
+          case IDM_ADDCAPI:
+            prompt_add_provider(IDEN_CAPI);
+            break;
+          case IDM_ADDPKCS:
+            prompt_add_provider(IDEN_PKCS);
+            break;
+          case IDM_ADDFIDO:
+            prompt_add_provider(IDEN_FIDO);
+            break;
+          case IDM_AUTOCERT:
+            if (toggle_provider_setting(command, cert_auto_load_certs))
+                autoload_providers();
+            break;
+          case IDM_SAVELIST:
+            if (toggle_provider_setting(command, cert_save_cert_list_enabled)) {
+                strbuf *list = strbuf_new();
+                for (int i = 0; i < pageant_count_ssh2_keys(); i++) {
+                    if (pageant_nth_ssh2_is_provider(i))
+                        append_provider(list, pageant_nth_ssh2_comment(i));
+                }
+                save_provider_list(list);
+            }
+            break;
+          case IDM_PINCACHE:
+            toggle_provider_setting(command, cert_cache_enabled);
+            break;
+          case IDM_PINFORGET:
+            toggle_provider_setting(command, cert_forget_pin_on_removal);
+            break;
+          case IDM_X509AUTH:
+            toggle_provider_setting(command, cert_auth_x509_enabled);
+            keylist_sync_x509();
+            break;
+          case IDM_CERTAUTH:
+            toggle_provider_setting(command, cert_auth_prompting);
+            break;
+          case IDM_SCONLY:
+            toggle_provider_setting(command, cert_smartcard_certs_only);
+            break;
+          case IDM_TRUSTED:
+            toggle_provider_setting(command, cert_trusted_certs_only);
+            break;
+          case IDM_NOEXPR:
+            toggle_provider_setting(command, cert_ignore_expired_certs);
+            break;
 #endif // PUTTY_CAC
           case IDM_REMOVE_ALL:
             pageant_delete_all();
@@ -2247,34 +2246,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     }
 #ifdef PUTTY_CAC
     if (cert_auto_load_certs(CERT_QUERY))
-    {
-        LPSTR* pszCert = NULL;
-        int iNumCert = cert_all_certs(&pszCert);
-        for (int iCert = 0; iCert < iNumCert; iCert++)
-        {
-            LPSTR szErr;
-            Filename* oFile = filename_from_str(pszCert[iCert]);
-            pageant_add_keyfile(oFile, NULL, &szErr, false);
-            filename_free(oFile);
-            sfree(pszCert[iCert]);
-        }
-        sfree(pszCert);
-    }
+        autoload_providers();
 
-    if (cert_save_cert_list_enabled(CERT_QUERY))
-    {
-        char *szKey = load_remembered_providers();
-        if (szKey) {
-            for (char* szKeyPart = szKey; *szKeyPart != '\0'; szKeyPart += strlen(szKeyPart) + 1)
-            {
-                char* szErr = NULL;
-                Filename* oFile = filename_from_str(szKeyPart);
-                pageant_add_keyfile(oFile, NULL, &szErr, false);
-                filename_free(oFile);
-                sfree(szErr);
-            }
-        }
-        sfree(szKey);
+    if (cert_save_cert_list_enabled(CERT_QUERY)) {
+        WCHAR *list = load_remembered_providers();
+        for (WCHAR *p = list; p && *p; p += wcslen(p) + 1)
+            add_provider(filename_from_wstr(p));
+        sfree(list);
     }
 
     AppendMenu(systray_menu, MF_ENABLED, IDM_VIEWKEYS, "&View Keys && Certs");
