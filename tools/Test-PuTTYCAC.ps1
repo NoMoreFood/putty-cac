@@ -34,8 +34,6 @@ $HostName = '127.0.0.1'
 $Port = 2222
 $UserName = 'testuser'
 
-Set-StrictMode -Version Latest
-
 $PSNativeCommandUseErrorActionPreference = $true
 
 # Initialize state and path hashtables for tracking test results and system resources
@@ -1281,7 +1279,7 @@ function Invoke-PageantAgentTest(
         Add-Result -Name "PAGEANT-AGENT-$Name" -Status 'Pass' -Detail 'SSH via Pageant agent socket authenticated successfully.'
     }
     finally {
-        if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+        Stop-Pageants
     }
 }
 
@@ -2417,7 +2415,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SHOWEXPIRED' -Status 'Pass' -Detail 'Verified expired certificates remain listed when the No Expired Certs filter is disabled.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
 
@@ -2439,7 +2437,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SCLOGONFILTER' -Status 'Pass' -Detail 'Verified -smartcardlogoncertsonly lists only smart card logon certificates.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
     else {
@@ -2466,7 +2464,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SAVELIST' -Status 'Pass' -Detail 'Pageant restored saved certificate list from registry.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
 }
