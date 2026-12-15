@@ -2345,16 +2345,14 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
     }
 
     $ExpiredCase = $Negative | Where-Object Name -eq 'NEG-EXPIRED' | Select-Object -First 1
+    $UntrustedCase = $Negative | Where-Object Name -eq 'NEG-UNTRUSTED' | Select-Object -First 1
     Remove-ItemProperty -LiteralPath 'HKCU:\Software\SimonTatham\PuTTY' -Name 'IgnoreCertName' `
         -ErrorAction SilentlyContinue
     $FilterArgs = @('-x509off', '-allowanycertoff',
         ($TrustTestRoots ? '-trustedcertsonly' : '-trustedcertsonlyoff'))
 
     # Test autoload with expiry and optional trust filters
-    $AutoloadArgs = [List[string]]::new()
-    $AutoloadArgs.AddRange([string[]]($FilterArgs + @(
-        '-autoload', '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff')))
-
+    $AutoloadArgs = $FilterArgs + @('-autoload', '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff')
     $Bridge = Start-Pageant -Arguments $AutoloadArgs -ClearSavedList
 
     try {
@@ -2365,48 +2363,50 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             if ($Keys -notcontains (Get-KeyId $Case.AuthorizedKey)) { throw "Missing autoloaded key for $($Case.Name)." }
         }
 
-        # Verify negative certificates are properly filtered
-        # NEG-SERVERAUTH (EKU) and NEG-EXPIRED (-ignoreexpiredcerts) are always
-        # filtered here; NEG-UNTRUSTED only when the trusted-certs check is active.
-        $ExpectedFiltered = if ($TrustTestRoots) {
-            @($Negative)
-        }
-        else {
-            @($Negative | Where-Object Name -ne 'NEG-UNTRUSTED')
-        }
-
-        foreach ($Case in $ExpectedFiltered) {
-            if ($Keys -contains $Case.KeyId) { throw "Unexpected filtered key listed for $($Case.Name)." }
+        # The self-signed client certificate is eligible only when trust filtering is off.
+        foreach ($Case in $Negative) {
+            $ShouldAutoload = $Case.Name -eq 'NEG-UNTRUSTED' -and -not $TrustTestRoots
+            $WasAutoloaded = $Keys -contains $Case.KeyId
+            if ($WasAutoloaded -ne $ShouldAutoload) {
+                throw "Unexpected autoload result for $($Case.Name)."
+            }
         }
 
         Add-Result -Name 'PAGEANT-AUTOLOAD' -Status 'Pass' -Detail (Get-PageantAutoloadMessage)
-
-        # -ignoreexpiredcerts must exclude expired certs from the list (issue #166)
         if ($ExpiredCase) {
-            if ($Keys -contains $ExpiredCase.KeyId) { throw 'Expected NEG-EXPIRED to be filtered out when -ignoreexpiredcerts is enabled.' }
             Add-Result -Name 'PAGEANT-IGNOREEXPIRED' -Status 'Pass' -Detail 'Verified -ignoreexpiredcerts filters expired certificates out of the autoload list.'
-        }
-
-        if ($TrustTestRoots -and ($Negative | Where-Object Name -eq 'NEG-UNTRUSTED')) {
-            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
-                -Detail 'Listed trusted certificates and excluded the untrusted client certificate.'
-        }
-        else {
-            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Skip' `
-                -Detail 'Trust filtering requires installed test roots and an untrusted client certificate.'
         }
     }
     finally {
-        if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+        Stop-Pageants
+    }
+
+    # Exercise rejection even when the host's trusted root store must remain unchanged.
+    if (-not $UntrustedCase) {
+        Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Skip' -Detail 'No untrusted client certificate available.'
+    }
+    elseif ($TrustTestRoots) {
+        Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
+            -Detail 'Listed trusted certificates and excluded the untrusted client certificate.'
+    }
+    else {
+        $Bridge = Start-Pageant -Arguments @('-x509off', '-allowanycertoff', '-autoload',
+            '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff', '-trustedcertsonly') -ClearSavedList
+        try {
+            $Keys = @(Get-PageantKeys -Agent $Bridge.Agent | ForEach-Object { Get-KeyId $_ })
+            if ($Keys -contains $UntrustedCase.KeyId) { throw 'The trust filter listed an untrusted client certificate.' }
+            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
+                -Detail 'The untrusted client certificate was listed only when trust filtering was off.'
+        }
+        finally {
+            Stop-Pageants
+        }
     }
 
     # OFF-state counterpart: with -ignoreexpiredcertsoff the expired cert must stay
     # listed. Mirror the trust filter so the chain path is checked too (issue #166).
     if ($ExpiredCase) {
-        $ShowExpiredArgs = [List[string]]::new()
-        $ShowExpiredArgs.AddRange([string[]]($FilterArgs + @(
-            '-autoload', '-ignoreexpiredcertsoff', '-smartcardlogoncertsonlyoff')))
-
+        $ShowExpiredArgs = $FilterArgs + @('-autoload', '-ignoreexpiredcertsoff', '-smartcardlogoncertsonlyoff')
         $Bridge = Start-Pageant -Arguments $ShowExpiredArgs -ClearSavedList
 
         try {

@@ -331,6 +331,22 @@ void cert_copy_to_clipboard(HWND hwnd, const char *text)
 	if (mem) GlobalFree(mem);
 }
 
+LPSTR cert_subject_name(PCCERT_CONTEXT cert, BOOL reverse)
+{
+	DWORD format = CERT_X500_NAME_STR | (reverse ? CERT_NAME_STR_REVERSE_FLAG : 0);
+	PCERT_NAME_BLOB subject = &cert->pCertInfo->Subject;
+	DWORD size = CertNameToStrA(X509_ASN_ENCODING, subject, format, NULL, 0);
+	if (!size) return NULL;
+
+	char *name = snewn(size, char);
+	if (CertNameToStrA(X509_ASN_ENCODING, subject, format, name, size) != size)
+	{
+		sfree(name);
+		return NULL;
+	}
+	return name;
+}
+
 LPSTR cert_subject_string(LPCSTR szCert)
 {
 	// sanity check
@@ -350,19 +366,9 @@ LPSTR cert_subject_string(LPCSTR szCert)
 	HCERTSTORE hCertStore = NULL;
 	if (cert_load_cert(szCert, &pCertContext, &hCertStore) == FALSE) return NULL;
 
-	// get name size
-	DWORD iSize = 0;
-	iSize = CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject,
-		CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, NULL, iSize);
-
-	// allocate and retrieve name
-	LPSTR szName = snewn(iSize, CHAR);
-	CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject,
-		CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, szName, iSize);
-
-	// clean and return
+	LPSTR szName = cert_subject_name(pCertContext, TRUE);
 	CertFreeCertificateContext(pCertContext);
-	CertCloseStore(hCertStore, 0);
+	if (hCertStore) CertCloseStore(hCertStore, 0);
 	return szName;
 }
 
@@ -379,7 +385,7 @@ VOID cert_display_cert(LPCSTR szCert, HWND hWnd)
 
 	// cleanup
 	CertFreeCertificateContext(pCertContext);
-	CertCloseStore(hCertStore, 0);
+	if (hCertStore) CertCloseStore(hCertStore, 0);
 }
 
 BOOL cert_check_x509_usage(PCCERT_CONTEXT pCertContext, PBOOL pbFoundSmartCardLogon)
@@ -449,38 +455,30 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 	if (!cert_check_x509_usage(pCertContext, &bFoundSmartCardLogon))
 		return FALSE;
 
-	// verify any excluded certificates are ignored
-	LPSTR sIgnoredCertName = cert_ignore_cert_name(NULL);
-	BOOL bIgnoredCertNameMatch = FALSE;
-	if (strlen(sIgnoredCertName) > 0)
+	// Ignore configured subject fragments in the certificate's original name order.
+	BOOL subjectExcluded = FALSE;
+	char *ignoredName = get_reg_sz_simple(HKEY_CURRENT_USER, PUTTY_REG_POS, "IgnoreCertName");
+	if (ignoredName && *ignoredName)
 	{
-		DWORD iSize = CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject, CERT_X500_NAME_STR, NULL, 0);
-		if (iSize > 0)
+		char *subject = cert_subject_name(pCertContext, FALSE);
+		if (subject)
 		{
-			LPSTR sSubjectName = malloc(iSize);
-			if (CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject, CERT_X500_NAME_STR, sSubjectName, iSize) == iSize)
-			{
-				bIgnoredCertNameMatch = strstr(_strupr(sSubjectName), _strupr(sIgnoredCertName)) != NULL;
-			}
-			free(sSubjectName);
+			_strupr(subject);
+			_strupr(ignoredName);
+			subjectExcluded = strstr(subject, ignoredName) != NULL;
+			sfree(subject);
 		}
 	}
-	free(sIgnoredCertName);
-	if (bIgnoredCertNameMatch) return FALSE;
+	sfree(ignoredName);
+	if (subjectExcluded) return FALSE;
 
-	// verify only smartcard card eku if requested
-	if (cert_smartcard_certs_only(CERT_QUERY))
-	{
-		if (!bFoundSmartCardLogon) return FALSE;
-	}
+	// Apply the remaining selection filters before building a trust chain.
+	if (cert_smartcard_certs_only(CERT_QUERY) && !bFoundSmartCardLogon)
+		return FALSE;
 
-	// verify time validity if requested
-	DWORD iFlags = CERT_STORE_TIME_VALIDITY_FLAG;
-	if (cert_ignore_expired_certs(CERT_QUERY))
-	{
-		if (CertVerifySubjectCertificateContext(pCertContext, NULL, &iFlags) == TRUE && iFlags != 0)
-			return FALSE;
-	}
+	BOOL checkTime = cert_ignore_expired_certs(CERT_QUERY);
+	if (checkTime && CertVerifyTimeValidity(NULL, pCertContext->pCertInfo) != 0)
+		return FALSE;
 
 	// build and validate certificate chain
 	if (cert_trusted_certs_only(CERT_QUERY))
@@ -494,7 +492,7 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 
 		// consider trusted if error was account offline crls
 		DWORD dwIgnoredErrors = CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
-		if (!cert_ignore_expired_certs(CERT_QUERY))
+		if (!checkTime)
 		{
 			// tolerate chain time errors only when not filtering expired certs
 			dwIgnoredErrors |= CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_NOT_TIME_NESTED;
