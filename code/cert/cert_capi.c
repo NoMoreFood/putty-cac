@@ -381,11 +381,14 @@ BOOL cert_capi_delete_key(LPCSTR szCert)
 		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 	}
 
-	// cleanup certificate handles and return
-	if (bSuccess) CertDeleteCertificateFromStore(pCertCtx);
-	else if (pCertCtx != NULL) { CertFreeCertificateContext(pCertCtx); }
-	if (hCertStore != NULL) { CertCloseStore(hCertStore, 0); }
-	if (pProviderInfo != NULL) sfree(pProviderInfo);
+	// Deleting from the store releases the certificate context even if deletion fails.
+	if (bSuccess)
+		bSuccess = CertDeleteCertificateFromStore(pCertCtx);
+	else
+		CertFreeCertificateContext(pCertCtx);
+
+	CertCloseStore(hCertStore, 0);
+	sfree(pProviderInfo);
 	return bSuccess;
 }
 
