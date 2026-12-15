@@ -34,17 +34,6 @@
 #include "pkcs\pkcs11.h"
 #pragma pack(pop, cryptoki)
 
-// functions used within the pkcs module
-PCCERT_CONTEXT pkcs_get_cert_from_token(CK_FUNCTION_LIST_PTR FunctionList,
-	CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, LPCSTR szFile);
-CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary);
-void * pkcs_get_attribute_value(CK_FUNCTION_LIST_PTR FunctionList, CK_SESSION_HANDLE hSession,
-	CK_OBJECT_HANDLE hObject, CK_ATTRIBUTE_TYPE iAttribute, CK_ULONG_PTR iValueSize);
-void pkcs_lookup_token_cert(CK_FUNCTION_LIST_PTR pFunctionList,
-	LPCSTR szLibrary, LPCBYTE pbThumb,
-	CK_SESSION_HANDLE_PTR phSession, CK_OBJECT_HANDLE_PTR phObject,
-	CK_ATTRIBUTE aFindCriteria[], CK_ULONG iFindCriteria, BOOL bReturnFirst);
-
 #define PKCS_MAX_ECDSA_COORDINATE_SIZE 66
 
 static CK_SLOT_ID* pkcs_get_slot_list(CK_FUNCTION_LIST_PTR pFunctionList, CK_ULONG_PTR piSlotCount)
@@ -87,84 +76,260 @@ static CK_SLOT_ID* pkcs_get_slot_list(CK_FUNCTION_LIST_PTR pFunctionList, CK_ULO
 	return NULL;
 }
 
-static BOOL pkcs_has_protected_authentication_path(CK_FUNCTION_LIST_PTR pFunctionList, CK_SESSION_HANDLE hSession)
+typedef struct
 {
-	CK_SESSION_INFO tSessionInfo;
-	CK_TOKEN_INFO tTokenInfo;
-	return pFunctionList->C_GetSessionInfo(hSession, &tSessionInfo) == CKR_OK &&
-		pFunctionList->C_GetTokenInfo(tSessionInfo.slotID, &tTokenInfo) == CKR_OK &&
-		(tTokenInfo.flags & CKF_PROTECTED_AUTHENTICATION_PATH) != 0;
+	CK_FUNCTION_LIST_PTR functions;
+	LPCSTR library;
+	CK_SLOT_ID slot;
+	CK_SESSION_HANDLE session;
+	CK_OBJECT_HANDLE certificate;
+} pkcs_token;
+
+static CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary);
+
+static LPBYTE pkcs_get_attribute_value(pkcs_token *token, CK_OBJECT_HANDLE object,
+	CK_ATTRIBUTE_TYPE type, CK_ULONG_PTR size)
+{
+	// The attribute can change between the size and value queries.
+	CK_ATTRIBUTE attr = { type, NULL_PTR, 0 };
+	CK_C_GetAttributeValue getAttribute = token->functions->C_GetAttributeValue;
+	CK_RV result = getAttribute(token->session, object, &attr, 1);
+	if (result != CKR_OK || !attr.ulValueLen || attr.ulValueLen == CK_UNAVAILABLE_INFORMATION)
+		return NULL;
+
+	CK_ULONG capacity = attr.ulValueLen;
+	attr.pValue = malloc(capacity);
+	if (!attr.pValue) return NULL;
+
+	result = getAttribute(token->session, object, &attr, 1);
+	if (result != CKR_OK || !attr.ulValueLen || attr.ulValueLen > capacity)
+	{
+		free(attr.pValue);
+		return NULL;
+	}
+
+	*size = attr.ulValueLen;
+	return attr.pValue;
+}
+
+static PCCERT_CONTEXT pkcs_get_cert_from_token(pkcs_token *token, CK_OBJECT_HANDLE object)
+{
+	CK_ULONG size;
+	LPBYTE value = pkcs_get_attribute_value(token, object, CKA_VALUE, &size);
+	if (!value) return NULL;
+
+	PCCERT_CONTEXT cert = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, value, size);
+	free(value);
+	if (!cert) return NULL;
+
+	// Keep the library path with the certificate when it is copied to a selection store.
+	WCHAR *path = dup_mb_to_wc(CP_ACP, token->library);
+	CRYPT_DATA_BLOB blob = { (DWORD)((wcslen(path) + 1) * sizeof(WCHAR)), (PBYTE)path };
+	BOOL ok = CertSetCertificateContextProperty(cert, CERT_PVK_FILE_PROP_ID, 0, &blob);
+	sfree(path);
+	if (!ok)
+	{
+		CertFreeCertificateContext(cert);
+		return NULL;
+	}
+	return cert;
+}
+
+static BOOL pkcs_open_slot(pkcs_token *token, CK_SLOT_ID slot)
+{
+	token->slot = slot;
+	CK_C_OpenSession openSession = token->functions->C_OpenSession;
+	CK_RV result = openSession(slot, CKF_SERIAL_SESSION, NULL, NULL, &token->session);
+
+	// Some tokens only allow read-write sessions.
+	if (result != CKR_OK)
+		result = openSession(slot, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL, NULL, &token->session);
+	return result == CKR_OK;
+}
+
+// Return the matching certificate or copy every public certificate into the supplied store.
+static PCCERT_CONTEXT pkcs_read_certificates(pkcs_token *token, LPCBYTE thumb, HCERTSTORE store, DWORD disposition)
+{
+	CK_BBOOL bFalse = CK_FALSE, bTrue = CK_TRUE;
+	CK_OBJECT_CLASS type = CKO_CERTIFICATE;
+	CK_ATTRIBUTE criteria[] = {
+		{ CKA_CLASS, &type, sizeof(type) },
+		{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
+		{ CKA_PRIVATE, &bFalse, sizeof(bFalse) }
+	};
+	CK_FUNCTION_LIST_PTR functions = token->functions;
+	if (functions->C_FindObjectsInit(token->session, criteria, _countof(criteria)) != CKR_OK)
+		return NULL;
+
+	PCCERT_CONTEXT match = NULL;
+	CK_OBJECT_HANDLE objects[16];
+	while (!match)
+	{
+		CK_ULONG count = 0;
+		CK_RV result = functions->C_FindObjects(token->session, objects, _countof(objects), &count);
+		if (result != CKR_OK || !count || count > _countof(objects))
+			break;
+
+		for (CK_ULONG i = 0; i < count; i++)
+		{
+			PCCERT_CONTEXT cert = pkcs_get_cert_from_token(token, objects[i]);
+			if (!cert) continue;
+
+			if (thumb && cert_context_matches_sha1(cert, thumb))
+			{
+				token->certificate = objects[i];
+				match = cert;
+				break;
+			}
+
+			if (store)
+				CertAddCertificateContextToStore(store, cert, disposition, NULL);
+			CertFreeCertificateContext(cert);
+		}
+	}
+
+	if (functions->C_FindObjectsFinal(token->session) != CKR_OK && match)
+	{
+		CertFreeCertificateContext(match);
+		return NULL;
+	}
+	return match;
+}
+
+static PCCERT_CONTEXT pkcs_open_certificate(LPCSTR selector, pkcs_token *token)
+{
+	BYTE thumb[SHA1_BINARY_SIZE];
+	if (!cert_parse_sha1_selector(selector, IDEN_PKCS, '=', thumb, &token->library)) return NULL;
+	token->functions = cert_pkcs_load_library(token->library);
+	if (!token->functions) return NULL;
+
+	// Keep the matching session open so object handles and key IDs stay local to the selected slot.
+	CK_ULONG count;
+	CK_SLOT_ID *slots = pkcs_get_slot_list(token->functions, &count);
+	PCCERT_CONTEXT cert = NULL;
+	for (CK_ULONG i = 0; i < count; i++)
+	{
+		if (!pkcs_open_slot(token, slots[i])) continue;
+		cert = pkcs_read_certificates(token, thumb, NULL, 0);
+		if (cert) break;
+		token->functions->C_CloseSession(token->session);
+	}
+	free(slots);
+	return cert;
+}
+
+static CK_RV pkcs_find_key(pkcs_token *token, CK_OBJECT_CLASS keyClass, CK_KEY_TYPE type,
+	CK_ATTRIBUTE match, CK_OBJECT_HANDLE_PTR key)
+{
+	CK_ATTRIBUTE criteria[] = {
+		{ CKA_CLASS, &keyClass, sizeof(keyClass) },
+		{ CKA_KEY_TYPE, &type, sizeof(type) },
+		match
+	};
+	CK_FUNCTION_LIST_PTR functions = token->functions;
+	*key = CK_INVALID_HANDLE;
+	CK_RV result = functions->C_FindObjectsInit(token->session, criteria, _countof(criteria));
+	if (result != CKR_OK) return result;
+
+	CK_ULONG count = 0;
+	result = functions->C_FindObjects(token->session, key, 1, &count);
+	CK_RV finalResult = functions->C_FindObjectsFinal(token->session);
+	if (result != CKR_OK) return result;
+	if (count > 1) return CKR_FUNCTION_FAILED;
+
+	// A successful search can have no matches until the user logs in.
+	if (!count) *key = CK_INVALID_HANDLE;
+	return finalResult;
 }
 
 BOOL cert_pkcs_test_hash(LPCSTR szCert, DWORD iHashRequest)
 {
 	if (!cert_hash_alg(NULL, iHashRequest, NULL, NULL)) return FALSE;
 
-	BYTE pbThumb[SHA1_BINARY_SIZE];
-	LPCSTR szLibrary;
-	if (!cert_parse_sha1_selector(szCert, IDEN_PKCS, '=', pbThumb, &szLibrary)) return FALSE;
-	CK_FUNCTION_LIST_PTR pFunctionList = cert_pkcs_load_library(szLibrary);
-	if (pFunctionList == NULL) return FALSE;
+	pkcs_token token;
+	PCCERT_CONTEXT cert = pkcs_open_certificate(szCert, &token);
+	if (!cert) return FALSE;
 
-	CK_BBOOL bFalse = CK_FALSE, bTrue = CK_TRUE;
-	CK_OBJECT_CLASS iObjectType = CKO_CERTIFICATE;
-	CK_ATTRIBUTE aFindCriteria[] = {
-		{ CKA_CLASS, &iObjectType, sizeof(iObjectType) },
-		{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
-		{ CKA_PRIVATE, &bFalse, sizeof(bFalse) }
-	};
-	CK_SESSION_HANDLE hSession = CK_INVALID_HANDLE;
-	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
-	pkcs_lookup_token_cert(pFunctionList, szLibrary, pbThumb, &hSession, &hObject,
-		aFindCriteria, _countof(aFindCriteria), FALSE);
-	if (hSession == CK_INVALID_HANDLE || hObject == CK_INVALID_HANDLE)
-	{
-		if (hSession != CK_INVALID_HANDLE)
-			pFunctionList->C_CloseSession(hSession);
-		return FALSE;
-	}
+	// Choose the signing mechanism for the certificate's public key.
+	PCERT_PUBLIC_KEY_INFO info = &cert->pCertInfo->SubjectPublicKeyInfo;
+	CK_MECHANISM_TYPE mechanism = 0;
+	if (!strcmp(info->Algorithm.pszObjId, szOID_RSA_RSA))
+		mechanism = CKM_RSA_PKCS;
+	else if (!strcmp(info->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY))
+		mechanism = CKM_ECDSA;
 
-	PCCERT_CONTEXT pCertContext = pkcs_get_cert_from_token(pFunctionList, hSession, hObject, szLibrary);
-	CK_SESSION_INFO tSessionInfo;
-	CK_MECHANISM_TYPE iMechanism = 0;
-	DWORD iKeyBits = 0;
-	if (pCertContext != NULL)
-	{
-		LPCSTR sAlgorithm = pCertContext->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId;
-		if (!strcmp(sAlgorithm, szOID_RSA_RSA)) iMechanism = CKM_RSA_PKCS;
-		else if (!strcmp(sAlgorithm, szOID_ECC_PUBLIC_KEY))
-			iMechanism = CKM_ECDSA;
-		iKeyBits = CertGetPublicKeyLength(X509_ASN_ENCODING, &pCertContext->pCertInfo->SubjectPublicKeyInfo);
-	}
+	DWORD bits = CertGetPublicKeyLength(X509_ASN_ENCODING, info);
+	CertFreeCertificateContext(cert);
 
-	CK_MECHANISM_INFO tMechanismInfo;
-	BOOL bSupported = iMechanism != 0 && pFunctionList->C_GetSessionInfo(hSession, &tSessionInfo) == CKR_OK &&
-		pFunctionList->C_GetMechanismInfo(tSessionInfo.slotID, iMechanism, &tMechanismInfo) == CKR_OK &&
-		(tMechanismInfo.flags & CKF_SIGN) != 0 && iKeyBits != 0 &&
-		(tMechanismInfo.ulMinKeySize == 0 || iKeyBits >= tMechanismInfo.ulMinKeySize) &&
-		(tMechanismInfo.ulMaxKeySize == 0 || iKeyBits <= tMechanismInfo.ulMaxKeySize);
-	if (pCertContext != NULL) CertFreeCertificateContext(pCertContext);
-	pFunctionList->C_CloseSession(hSession);
-	return bSupported;
+	// Query the selected slot before closing its session.
+	CK_MECHANISM_INFO limits;
+	CK_RV result = CKR_FUNCTION_NOT_SUPPORTED;
+	if (mechanism && bits && token.functions->C_GetMechanismInfo)
+		result = token.functions->C_GetMechanismInfo(token.slot, mechanism, &limits);
+	token.functions->C_CloseSession(token.session);
+
+	if (result != CKR_OK || !(limits.flags & CKF_SIGN)) return FALSE;
+	if (limits.ulMinKeySize && bits < limits.ulMinKeySize) return FALSE;
+	if (limits.ulMaxKeySize && bits > limits.ulMaxKeySize) return FALSE;
+	return TRUE;
 }
 
-BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iDataToSignLen, int * iSigLen, LPCSTR sHashAlgName)
+static CK_RV pkcs_login(pkcs_token *token, LPCSTR selector, CK_USER_TYPE user)
 {
-	if (userkey == NULL || userkey->key == NULL || userkey->key->vt == NULL || iSigLen == NULL)
+	CK_C_Login login = token->functions->C_Login;
+	if (!login) return CKR_FUNCTION_NOT_SUPPORTED;
+
+	// Only the token may request a PIN when it has a protected authentication path.
+	CK_TOKEN_INFO info;
+	BOOL protectedPath = token->functions->C_GetTokenInfo &&
+		token->functions->C_GetTokenInfo(token->slot, &info) == CKR_OK &&
+		(info.flags & CKF_PROTECTED_AUTHENTICATION_PATH);
+	BOOL cached = FALSE;
+	LPSTR pin = NULL;
+	if (!protectedPath)
 	{
-		return NULL;
+		if (user == CKU_USER)
+			pin = cert_pin(selector, FALSE, &cached);
+		else
+			pin = cert_prompt_pin(FALSE);
+		if (!pin) return CKR_CANCEL;
 	}
+
+	// Retry only a rejected cached PIN, with fresh input from the user.
+	CK_ULONG pinLength = pin ? strlen(pin) : 0;
+	CK_RV result = login(token->session, user, (CK_UTF8CHAR_PTR)pin, pinLength);
+	if (cached && result != CKR_OK && result != CKR_USER_ALREADY_LOGGED_IN)
+	{
+		cert_pin_clear(selector);
+		if (result == CKR_PIN_INCORRECT || result == CKR_PIN_INVALID || result == CKR_PIN_LEN_RANGE)
+		{
+			SecureZeroMemory(pin, strlen(pin));
+			free(pin);
+			pin = cert_prompt_pin(FALSE);
+			if (!pin) return CKR_CANCEL;
+			result = login(token->session, user, (CK_UTF8CHAR_PTR)pin, strlen(pin));
+		}
+	}
+
+	if (pin)
+	{
+		if (result == CKR_OK && user == CKU_USER)
+			cert_cache_pin(selector, FALSE, pin);
+
+		SecureZeroMemory(pin, strlen(pin));
+		free(pin);
+	}
+	return result == CKR_USER_ALREADY_LOGGED_IN ? CKR_OK : result;
+}
+
+BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDataToSignLen,
+	int *iSigLen, LPCSTR sHashAlgName)
+{
+	if (!userkey || !userkey->key || !userkey->key->vt || !iSigLen) return NULL;
 	*iSigLen = 0;
 
-	// get the library to load from based on comment
-	BYTE pbThumb[SHA1_BINARY_SIZE];
-	LPCSTR szLibrary;
-	if (!cert_parse_sha1_selector(userkey->comment, IDEN_PKCS, '=', pbThumb, &szLibrary))
-		return NULL;
-	CK_FUNCTION_LIST_PTR pFunctionList = cert_pkcs_load_library(szLibrary);
-	if (pFunctionList == NULL) return NULL;
-
-	// Match the token public key to the selected certificate.
+	// Choose the public key search attribute and signing mechanism together.
+	CK_MECHANISM tSignMech = { 0 };
 	LPBYTE pLookupValue = NULL, pModulus = NULL;
 	BYTE pEncoded[4 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE];
 	CK_ULONG iLookupSize = 0;
@@ -176,6 +341,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	{
 		struct cert_mldsa_key *key = container_of(userkey->key, struct cert_mldsa_key, sshk);
 		oType = CKK_ML_DSA;
+		tSignMech.mechanism = CKM_ML_DSA;
 		oAttribute = CKA_VALUE;
 		iLookupSize = mldsa->public_len;
 		pLookupValue = key->public_key->u;
@@ -183,6 +349,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	else if (cert_keyalg_is_ecdsa(userkey->key->vt))
 	{
 		oType = CKK_EC;
+		tSignMech.mechanism = CKM_ECDSA;
 		oAttribute = CKA_EC_POINT;
 		struct ecdsa_key *ec = container_of(userkey->key, struct ecdsa_key, sshk);
 
@@ -211,223 +378,112 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	else if (cert_keyalg_is_rsa(userkey->key->vt))
 	{
 		oType = CKK_RSA;
+		tSignMech.mechanism = CKM_RSA_PKCS;
 		oAttribute = CKA_MODULUS;
 		struct RSAKey * rsa = container_of(userkey->key, struct RSAKey, sshk);
 		iLookupSize = rsa->bytes;
-		pLookupValue = pModulus = malloc(iLookupSize);
-		if (pLookupValue == NULL) return NULL;
+		pModulus = malloc(iLookupSize);
+		if (!pModulus) return NULL;
 		for (int i = 0; i < iLookupSize; i++)
 		{
-			pLookupValue[iLookupSize - i - 1] = mp_get_byte(rsa->modulus, i);
+			pModulus[iLookupSize - i - 1] = mp_get_byte(rsa->modulus, i);
 		}
+		pLookupValue = pModulus;
 	}
 	else
 	{
 		return NULL;
 	}
 
-	// setup the find structure to identify the public key on the token
-	CK_OBJECT_CLASS iPublicType = CKO_PUBLIC_KEY;
-	CK_ATTRIBUTE aFindPubCriteria[] = {
-		{ CKA_CLASS,     &iPublicType,  sizeof(CK_OBJECT_CLASS) },
-		{ oAttribute,    pLookupValue,  iLookupSize },
-		{ CKA_KEY_TYPE,  &oType,        sizeof(CK_KEY_TYPE) }
-	};
+	// Match the public key only on the slot containing the selected certificate.
+	pkcs_token token;
+	PCCERT_CONTEXT cert = pkcs_open_certificate(userkey->comment, &token);
+	if (!cert)
+	{
+		free(pModulus);
+		return NULL;
+	}
+	CertFreeCertificateContext(cert);
+	CK_FUNCTION_LIST_PTR pFunctionList = token.functions;
+	CK_SESSION_HANDLE hSession = token.session;
 
-	// get a handle to the session of the token and the public key object
-	CK_SESSION_HANDLE hSession = CK_INVALID_HANDLE;
-	CK_OBJECT_HANDLE hPublicKey = CK_INVALID_HANDLE;
-	pkcs_lookup_token_cert(pFunctionList, szLibrary, pbThumb, &hSession,
-		&hPublicKey, aFindPubCriteria, _countof(aFindPubCriteria), TRUE);
-
-	// cleanup the modulus since we no longer need it
+	// Prefer the public key's ID, falling back to the certificate's ID.
+	CK_OBJECT_HANDLE hPublicKey;
+	CK_ATTRIBUTE lookup = { oAttribute, pLookupValue, iLookupSize };
+	CK_ATTRIBUTE id = { CKA_ID, NULL, 0 };
+	CK_RV iResult = pkcs_find_key(&token, CKO_PUBLIC_KEY, oType, lookup, &hPublicKey);
+	if (iResult == CKR_OK && hPublicKey != CK_INVALID_HANDLE)
+		id.pValue = pkcs_get_attribute_value(&token, hPublicKey, CKA_ID, &id.ulValueLen);
 	free(pModulus);
 
-	// check for error
-	if (hSession == CK_INVALID_HANDLE || hPublicKey == CK_INVALID_HANDLE)
+	if (!id.pValue)
+		id.pValue = pkcs_get_attribute_value(&token, token.certificate, CKA_ID, &id.ulValueLen);
+	if (!id.pValue)
 	{
-		// when public key entry does not exist,
-		// we try to locate key id by certificate's id
-		CK_BBOOL bFalse = CK_FALSE;
-		CK_BBOOL bTrue = CK_TRUE;
-		CK_OBJECT_CLASS iObjectType = CKO_CERTIFICATE;
-		CK_ATTRIBUTE aFindCriteria[] = {
-			{ CKA_CLASS,    &iObjectType, sizeof(CK_OBJECT_CLASS) },
-			{ CKA_TOKEN,    &bTrue,       sizeof(CK_BBOOL) },
-			{ CKA_PRIVATE,  &bFalse,      sizeof(CK_BBOOL) }
-		};
-		pkcs_lookup_token_cert(pFunctionList, szLibrary, pbThumb,
-			&hSession, &hPublicKey,
-			aFindCriteria, _countof(aFindCriteria), FALSE);
-		if (hSession == CK_INVALID_HANDLE || hPublicKey == CK_INVALID_HANDLE)
-		{
-			// error
-			if (hSession != CK_INVALID_HANDLE) pFunctionList->C_CloseSession(hSession);
-			return NULL;
-		}
-	} 
-	// fetch the id of the public key so we can find 
-	// the corresponding private key id
-	CK_ULONG iSize = 0;
-	LPBYTE pSharedKeyId = pkcs_get_attribute_value(pFunctionList,
-		hSession, hPublicKey, CKA_ID, &iSize);
-
-	// check for error
-	if (pSharedKeyId == NULL)
-	{
-		// error
 		pFunctionList->C_CloseSession(hSession);
 		return NULL;
 	}
 
-	// setup the find structure to identify the private key on the token
-	CK_OBJECT_CLASS iPrivateType = CKO_PRIVATE_KEY;
-	CK_ATTRIBUTE aFindPrivateCriteria[] = {
-		{ CKA_CLASS,    &iPrivateType,	sizeof(CK_OBJECT_CLASS) },
-		{ CKA_ID,		pSharedKeyId,	iSize },
-		{ CKA_KEY_TYPE, &oType, sizeof(oType) },
-	};
-	CK_ULONG privateCriteriaCount = mldsa ? _countof(aFindPrivateCriteria) : 2;
-
-	// attempt to lookup the private key without logging in
-	CK_OBJECT_HANDLE hPrivateKey;
-	CK_ULONG iCertListSize = 0;
-	if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
-		pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
-		pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
+	// Tokens may hide private objects or explicitly require login before a search.
+	CK_OBJECT_HANDLE hPrivateKey = CK_INVALID_HANDLE;
+	iResult = pkcs_find_key(&token, CKO_PRIVATE_KEY, oType, id, &hPrivateKey);
+	BOOL loginForSearch = iResult == CKR_USER_NOT_LOGGED_IN ||
+		(iResult == CKR_OK && hPrivateKey == CK_INVALID_HANDLE);
+	if (loginForSearch)
 	{
-		// error
-		free(pSharedKeyId);
+		iResult = pkcs_login(&token, userkey->comment, CKU_USER);
+		if (iResult == CKR_OK)
+			iResult = pkcs_find_key(&token, CKO_PRIVATE_KEY, oType, id, &hPrivateKey);
+	}
+	free(id.pValue);
+	if (iResult != CKR_OK || hPrivateKey == CK_INVALID_HANDLE)
+	{
 		pFunctionList->C_CloseSession(hSession);
 		return NULL;
 	}
-	BOOL bProtectedAuthentication = pkcs_has_protected_authentication_path(pFunctionList, hSession);
-
-	// Authenticate through the token's protected path or a software PIN.
-	if (iCertListSize == 0)
-	{
-		BOOL bCached = FALSE;
-		LPSTR szPin = bProtectedAuthentication ? NULL : cert_pin(userkey->comment, FALSE, &bCached);
-		if (!bProtectedAuthentication && szPin == NULL)
-		{
-			// error
-			free(pSharedKeyId);
-			pFunctionList->C_CloseSession(hSession);
-			return NULL;
-		}
-
-		// login to the card to unlock the private key
-		CK_RV iLoginResult = pFunctionList->C_Login(hSession, CKU_USER, (CK_UTF8CHAR_PTR)szPin,
-			szPin != NULL ? strlen(szPin) : 0);
-		if (bCached && iLoginResult != CKR_OK && iLoginResult != CKR_USER_ALREADY_LOGGED_IN)
-		{
-			cert_pin_clear(userkey->comment);
-			if (iLoginResult == CKR_PIN_INCORRECT || iLoginResult == CKR_PIN_INVALID ||
-				iLoginResult == CKR_PIN_LEN_RANGE)
-			{
-				SecureZeroMemory(szPin, strlen(szPin));
-				free(szPin);
-				szPin = cert_prompt_pin(FALSE);
-				iLoginResult = szPin != NULL ? pFunctionList->C_Login(hSession, CKU_USER,
-					(CK_UTF8CHAR_PTR)szPin, strlen(szPin)) : CKR_CANCEL;
-			}
-		}
-		if (iLoginResult != CKR_OK && iLoginResult != CKR_USER_ALREADY_LOGGED_IN)
-		{
-			// error
-			if (szPin != NULL) SecureZeroMemory(szPin, strlen(szPin));
-			free(szPin);
-			free(pSharedKeyId);
-			pFunctionList->C_CloseSession(hSession);
-			return NULL;
-		}
-
-		// add to pin cache if enabled
-		if (szPin != NULL && cert_cache_enabled(CERT_QUERY))
-		{
-			cert_cache_pin(userkey->comment, FALSE, szPin);
-		}
-
-		// cleanup creds
-		if (szPin != NULL) SecureZeroMemory(szPin, strlen(szPin));
-		free(szPin);
-
-		// attempt to lookup the private key
-		iCertListSize = 0;
-		if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
-			pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
-			pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
-		{
-			// error
-			free(pSharedKeyId);
-			pFunctionList->C_CloseSession(hSession);
-			return NULL;
-		}
-
-		// check for error
-		if (iCertListSize == 0)
-		{
-			// error
-			free(pSharedKeyId);
-			pFunctionList->C_CloseSession(hSession);
-			return NULL;
-		}
-	}
-
-	// no longer need the shared key identifier
-	free(pSharedKeyId);
 
 	// Detect keys which require a fresh login for every signature.
 	CK_BBOOL bAlwaysAuthenticateValue = CK_FALSE;
 	CK_ATTRIBUTE tAlwaysAuthenticate = {
 		CKA_ALWAYS_AUTHENTICATE, &bAlwaysAuthenticateValue, sizeof(bAlwaysAuthenticateValue)
 	};
-	BOOL bAlwaysAuthenticate = pFunctionList->C_GetAttributeValue(
-		hSession, hPrivateKey, &tAlwaysAuthenticate, 1) == CKR_OK &&
-		tAlwaysAuthenticate.ulValueLen == sizeof(bAlwaysAuthenticateValue) && bAlwaysAuthenticateValue == CK_TRUE;
+	CK_RV attributeResult = pFunctionList->C_GetAttributeValue(hSession, hPrivateKey, &tAlwaysAuthenticate, 1);
+	BOOL bAlwaysAuthenticate = attributeResult == CKR_OK &&
+		tAlwaysAuthenticate.ulValueLen == sizeof(bAlwaysAuthenticateValue) &&
+		bAlwaysAuthenticateValue == CK_TRUE;
 
 	// CKM_ML_DSA signs the complete message and defaults to an empty context.
 	DWORD inputLen = iDataToSignLen;
-	LPBYTE digest = mldsa ? NULL : cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, TRUE);
-	CK_BYTE_PTR input = mldsa ? (CK_BYTE_PTR)pDataToSign : digest;
+	CK_BYTE_PTR input = (CK_BYTE_PTR)pDataToSign;
+	LPBYTE digest = NULL;
+	if (!mldsa)
+	{
+		digest = cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, TRUE);
+		input = digest;
+	}
 	if (input == NULL)
 	{
 		pFunctionList->C_CloseSession(hSession);
 		return NULL;
 	}
 
-	CK_MECHANISM tSignMech = { 0 };
-	tSignMech.mechanism = mldsa ? CKM_ML_DSA : oType == CKK_RSA ? CKM_RSA_PKCS : CKM_ECDSA;
+	// A token may allow the key search but require login when signing starts.
+	iResult = CKR_FUNCTION_NOT_SUPPORTED;
+	if (pFunctionList->C_SignInit && pFunctionList->C_Sign)
+		iResult = pFunctionList->C_SignInit(hSession, &tSignMech, hPrivateKey);
+	if (iResult == CKR_USER_NOT_LOGGED_IN && !loginForSearch)
+	{
+		iResult = pkcs_login(&token, userkey->comment, CKU_USER);
+		if (iResult == CKR_OK)
+			iResult = pFunctionList->C_SignInit(hSession, &tSignMech, hPrivateKey);
+	}
 
-	// Sign with the token's private key.
+	// Per-signature authentication must follow a successful C_SignInit.
+	if (iResult == CKR_OK && bAlwaysAuthenticate)
+		iResult = pkcs_login(&token, userkey->comment, CKU_CONTEXT_SPECIFIC);
+
 	CK_BYTE_PTR pSignature = NULL;
 	CK_ULONG iSignatureLen = 0;
-	CK_RV iResult = CKR_OK;
-
-	iResult = pFunctionList->C_SignInit(hSession, &tSignMech, hPrivateKey);
-	if (iResult == CKR_OK && bAlwaysAuthenticate)
-	{
-		// Use the token's protected path or request fresh per-signature consent.
-		if (bProtectedAuthentication)
-		{
-			iResult = pFunctionList->C_Login(hSession, CKU_CONTEXT_SPECIFIC, NULL_PTR, 0);
-		}
-		else
-		{
-			LPSTR szPin = cert_prompt_pin(FALSE);
-			if (szPin == NULL)
-			{
-				iResult = CKR_CANCEL;
-			}
-			else
-			{
-				iResult = pFunctionList->C_Login(hSession, CKU_CONTEXT_SPECIFIC, (CK_UTF8CHAR_PTR)szPin, strlen(szPin));
-				SecureZeroMemory(szPin, strlen(szPin));
-				free(szPin);
-			}
-		}
-		if (iResult == CKR_USER_ALREADY_LOGGED_IN) iResult = CKR_OK;
-	}
 
 	if (iResult != CKR_OK ||
 		(iResult = pFunctionList->C_Sign(hSession, input, inputLen, NULL, &iSignatureLen)) != CKR_OK ||
@@ -436,7 +492,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 			pSignature = snewn(iSignatureLen, CK_BYTE), &iSignatureLen)) != CKR_OK)
 	{
 		// Let the SSH client or agent report ML-DSA failures without opening a modal dialog.
-		if (!mldsa)
+		if (!mldsa && iResult != CKR_CANCEL)
 		{
 			LPCSTR szMessage = iResult == CKR_KEY_TYPE_INCONSISTENT ?
 				"The PKCS library reported the selected certificate cannot be used to sign data." :
@@ -455,112 +511,29 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	return pSignature;
 }
 
-static void pkcs_add_token_certs(CK_FUNCTION_LIST_PTR pFunctionList, CK_SESSION_HANDLE hSession,
-	LPCSTR szLibrary, HCERTSTORE hStore, DWORD iDisposition)
-{
-	CK_BBOOL bFalse = CK_FALSE;
-	CK_BBOOL bTrue = CK_TRUE;
-	CK_OBJECT_CLASS iObjectType = CKO_CERTIFICATE;
-	CK_ATTRIBUTE aFindCriteria[] = {
-		{ CKA_CLASS, &iObjectType, sizeof(iObjectType) },
-		{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
-		{ CKA_PRIVATE, &bFalse, sizeof(bFalse) }
-	};
-	if (pFunctionList->C_FindObjectsInit(hSession, aFindCriteria, _countof(aFindCriteria)) != CKR_OK) return;
-
-	// Enumerate every certificate batch in the slot.
-	for (;;)
-	{
-		CK_OBJECT_HANDLE aCertList[16];
-		CK_ULONG iCertListSize = 0;
-		if (pFunctionList->C_FindObjects(hSession, aCertList, _countof(aCertList), &iCertListSize) != CKR_OK ||
-			iCertListSize == 0)
-		{
-			break;
-		}
-
-		for (CK_ULONG iCert = 0; iCert < iCertListSize; iCert++)
-		{
-			PCCERT_CONTEXT pCertContext = pkcs_get_cert_from_token(
-				pFunctionList, hSession, aCertList[iCert], szLibrary);
-			if (pCertContext == NULL) continue;
-			CertAddCertificateContextToStore(hStore, pCertContext, iDisposition, NULL);
-			CertFreeCertificateContext(pCertContext);
-		}
-	}
-	pFunctionList->C_FindObjectsFinal(hSession);
-}
-
 void cert_pkcs_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* phStore)
 {
-	BYTE pbThumb[SHA1_BINARY_SIZE];
-	LPCSTR szLibrary;
-	if (!cert_parse_sha1_selector(szCert, IDEN_PKCS, '=', pbThumb, &szLibrary))
-		return;
+	pkcs_token token;
+	*ppCertCtx = pkcs_open_certificate(szCert, &token);
+	if (!*ppCertCtx) return;
 
-	CK_FUNCTION_LIST_PTR pFunctionList = cert_pkcs_load_library(szLibrary);
-	if (pFunctionList == NULL) return;
-
-	CK_BBOOL bFalse = CK_FALSE;
-	CK_BBOOL bTrue = CK_TRUE;
-	CK_OBJECT_CLASS iObjectType = CKO_CERTIFICATE;
-	CK_ATTRIBUTE aFindCriteria[] = {
-		{ CKA_CLASS,    &iObjectType, sizeof(CK_OBJECT_CLASS) },
-		{ CKA_TOKEN,    &bTrue,       sizeof(CK_BBOOL) },
-		{ CKA_PRIVATE,  &bFalse,      sizeof(CK_BBOOL) }
-	};
-
-	CK_SESSION_HANDLE hSession = CK_INVALID_HANDLE;
-	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
-	pkcs_lookup_token_cert(pFunctionList, szLibrary, pbThumb,
-		&hSession, &hObject,
-		aFindCriteria, _countof(aFindCriteria), FALSE);
-	if (hSession == CK_INVALID_HANDLE || hObject == CK_INVALID_HANDLE)
+	// RFC 6187 intermediates may be available only on the selected token.
+	*phStore = CertOpenStore(CERT_STORE_PROV_MEMORY, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+		0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+	if (*phStore)
 	{
-		if (hSession != CK_INVALID_HANDLE)
-			pFunctionList->C_CloseSession(hSession);
-		return;
+		CertAddCertificateContextToStore(*phStore, *ppCertCtx, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+		pkcs_read_certificates(&token, NULL, *phStore, CERT_STORE_ADD_REPLACE_EXISTING);
 	}
-
-	// lookup the cert in the token
-	*phStore = NULL;
-	*ppCertCtx = pkcs_get_cert_from_token(
-		pFunctionList, hSession, hObject, szLibrary);
-
-	/*
-	 * Keep every certificate from the selected token available to the Windows
-	 * chain engine. RFC 6187 requires all non-root intermediates, and PKCS #11
-	 * token certificates are not necessarily installed in a Windows store.
-	 */
-	if (*ppCertCtx != NULL)
-	{
-		HCERTSTORE hMemoryStore = CertOpenStore(
-			CERT_STORE_PROV_MEMORY,
-			X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-			0, CERT_STORE_CREATE_NEW_FLAG, NULL);
-		if (hMemoryStore != NULL)
-		{
-			CertAddCertificateContextToStore(
-				hMemoryStore, *ppCertCtx, CERT_STORE_ADD_REPLACE_EXISTING,
-				NULL);
-
-			pkcs_add_token_certs(pFunctionList, hSession, szLibrary, hMemoryStore, CERT_STORE_ADD_REPLACE_EXISTING);
-
-			*phStore = hMemoryStore;
-		}
-	}
-
-	// cleanup
-	if (hSession != CK_INVALID_HANDLE) pFunctionList->C_CloseSession(hSession);
+	token.functions->C_CloseSession(token.session);
 }
 
-CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary)
+static CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary)
 {
 	typedef struct PROGRAM_ITEM
 	{
 		struct PROGRAM_ITEM * NextItem;
 		LPCSTR Path;
-		HMODULE Library;
 		CK_FUNCTION_LIST_PTR FunctionList;
 	} PROGRAM_ITEM;
 
@@ -595,7 +568,10 @@ CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary)
 	CK_FUNCTION_LIST_PTR hFunctionList = NULL;
 	CK_C_GetFunctionList C_GetFunctionList =
 		(CK_C_GetFunctionList)GetProcAddress(hModule, "C_GetFunctionList");
-	if (C_GetFunctionList == NULL || C_GetFunctionList(&hFunctionList) != CKR_OK)
+	if (!C_GetFunctionList || C_GetFunctionList(&hFunctionList) != CKR_OK || !hFunctionList ||
+		!hFunctionList->C_Initialize || !hFunctionList->C_GetSlotList || !hFunctionList->C_OpenSession ||
+		!hFunctionList->C_CloseSession || !hFunctionList->C_FindObjectsInit || !hFunctionList->C_FindObjects ||
+		!hFunctionList->C_FindObjectsFinal || !hFunctionList->C_GetAttributeValue)
 	{
 		// does not look like a valid PKCS library
 		LPCSTR szMessage = "PuTTY was able to read the selected library file " \
@@ -623,9 +599,8 @@ CK_FUNCTION_LIST_PTR cert_pkcs_load_library(LPCSTR szLibrary)
 	}
 
 	// add the item to the linked list
-	PROGRAM_ITEM * hItem = (PROGRAM_ITEM *)calloc(1, sizeof(struct PROGRAM_ITEM));
-	hItem->Path = _strdup(szLibrary);
-	hItem->Library = hModule;
+	PROGRAM_ITEM *hItem = snew(PROGRAM_ITEM);
+	hItem->Path = dupstr(szLibrary);
 	hItem->FunctionList = hFunctionList;
 	hItem->NextItem = LibraryList;
 	LibraryList = hItem;
@@ -670,206 +645,17 @@ HCERTSTORE cert_pkcs_get_cert_store()
 		return NULL;
 	}
 
-	// enumerate all slot counts
+	// Enumerate every slot, including tokens which require a read-write session.
+	pkcs_token token = { pFunctionList, szFile };
 	for (CK_ULONG iSlot = 0; iSlot < iSlotCount; iSlot++)
 	{
-		// open the session - first try read-only and then read-write
-		CK_SESSION_HANDLE hSession;
-		if (pFunctionList->C_OpenSession(pSlotList[iSlot],
-				CKF_SERIAL_SESSION, NULL_PTR, NULL_PTR, &hSession) != CKR_OK &&
-			pFunctionList->C_OpenSession(pSlotList[iSlot],
-				CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) != CKR_OK)
-		{
-			continue;
-		}
-
-		pkcs_add_token_certs(pFunctionList, hSession, tFileNameInfo.lpstrFile, hMemoryStore, CERT_STORE_ADD_ALWAYS);
-
-		// cleanup 
-		pFunctionList->C_CloseSession(hSession);
+		if (!pkcs_open_slot(&token, pSlotList[iSlot])) continue;
+		pkcs_read_certificates(&token, NULL, hMemoryStore, CERT_STORE_ADD_ALWAYS);
+		pFunctionList->C_CloseSession(token.session);
 	}
 
 	free(pSlotList);
 	return hMemoryStore;
-}
-
-void * pkcs_get_attribute_value(CK_FUNCTION_LIST_PTR FunctionList, CK_SESSION_HANDLE hSession,
-	CK_OBJECT_HANDLE hObject, CK_ATTRIBUTE_TYPE iAttribute, CK_ULONG_PTR iValueSize)
-{
-	// attributes to query from the certificate
-	CK_ATTRIBUTE aAttribute = { iAttribute, NULL_PTR, 0 };
-
-	// query to see the sizes of the requested attributes
-	if (FunctionList->C_GetAttributeValue(hSession, hObject, &aAttribute, 1) != CKR_OK)
-	{
-		// error
-		return NULL;
-	}
-	if (aAttribute.ulValueLen == CK_UNAVAILABLE_INFORMATION ||
-		aAttribute.ulValueLen == 0 ||
-		aAttribute.ulValueLen > (CK_ULONG)SIZE_MAX)
-	{
-		return NULL;
-	}
-
-	// allocate memory for the requested attributes
-	aAttribute.pValue = malloc(aAttribute.ulValueLen);
-
-	// query to see the sizes of the requested attributes
-	if (FunctionList->C_GetAttributeValue(hSession, hObject, &aAttribute, 1) != CKR_OK)
-	{
-		// free memory for the requested attributes
-		free(aAttribute.pValue);
-
-		// error
-		return NULL;
-	}
-
-	// set returned size if requested
-	if (iValueSize != NULL)
-	{
-		*iValueSize = aAttribute.ulValueLen;
-	}
-
-	return aAttribute.pValue;
-}
-
-PCCERT_CONTEXT pkcs_get_cert_from_token(CK_FUNCTION_LIST_PTR FunctionList,
-	CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, LPCSTR szFile)
-{
-	// query value from string
-	CK_ULONG iValue = 0;
-	void * pValue = pkcs_get_attribute_value(FunctionList, hSession, hObject, CKA_VALUE, &iValue);
-
-	// query to see the sizes of the requested attributes
-	if (pValue == NULL)
-	{
-		// error
-		return NULL;
-	}
-
-	// create a certificate context from this token
-	PCCERT_CONTEXT pCertObject = CertCreateCertificateContext(
-		X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, pValue, iValue);
-	if (pCertObject == NULL)
-	{
-		free(pValue);
-		return NULL;
-	}
-	
-	// store the pkcs library as an attribute on the certificate
-	int iFileNameChars = MultiByteToWideChar(
-		CP_ACP, 0, szFile, -1, NULL, 0);
-	LPWSTR sFileNameWide = iFileNameChars > 0 ?
-		malloc((size_t)iFileNameChars * sizeof(WCHAR)) : NULL;
-	if (sFileNameWide == NULL || MultiByteToWideChar(
-		CP_ACP, 0, szFile, -1, sFileNameWide, iFileNameChars) == 0)
-	{
-		CertFreeCertificateContext(pCertObject);
-		pCertObject = NULL;
-	}
-	else
-	{
-		CRYPT_DATA_BLOB tFileName = {
-			(DWORD)((size_t)iFileNameChars * sizeof(WCHAR)),
-			(PBYTE)sFileNameWide
-		};
-		if (!CertSetCertificateContextProperty(pCertObject, CERT_PVK_FILE_PROP_ID, 0, &tFileName))
-		{
-			CertFreeCertificateContext(pCertObject);
-			pCertObject = NULL;
-		}
-	}
-	free(sFileNameWide);
-
-	// cleanup and return
-	free(pValue);
-	return pCertObject;
-}
-
-void pkcs_lookup_token_cert(CK_FUNCTION_LIST_PTR pFunctionList,
-	LPCSTR szLibrary, LPCBYTE pbThumb,
-	CK_SESSION_HANDLE_PTR phSession, CK_OBJECT_HANDLE_PTR phObject,
-	CK_ATTRIBUTE aFindCriteria[], CK_ULONG iFindCriteria, BOOL bReturnFirst)
-{
-	if (pFunctionList == NULL || szLibrary == NULL || pbThumb == NULL ||
-		phSession == NULL || phObject == NULL)
-	{
-		return;
-	}
-
-	// Set default return values before any operation that can fail.
-	*phSession = CK_INVALID_HANDLE;
-	*phObject = CK_INVALID_HANDLE;
-
-	// Query the complete token slot list.
-	CK_ULONG iSlotCount = 0;
-	CK_SLOT_ID* pSlotList = pkcs_get_slot_list(pFunctionList, &iSlotCount);
-	if (pSlotList == NULL) return;
-
-	// Search every matching object batch in every token slot.
-	for (CK_ULONG iSlot = 0; iSlot < iSlotCount; iSlot++)
-	{
-		CK_SESSION_HANDLE hSession;
-		if (pFunctionList->C_OpenSession(pSlotList[iSlot],
-				CKF_SERIAL_SESSION, NULL_PTR, NULL_PTR, &hSession) != CKR_OK &&
-			pFunctionList->C_OpenSession(pSlotList[iSlot],
-				CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) != CKR_OK)
-		{
-			continue;
-		}
-
-		if (pFunctionList->C_FindObjectsInit(hSession, aFindCriteria, iFindCriteria) != CKR_OK)
-		{
-			pFunctionList->C_CloseSession(hSession);
-			continue;
-		}
-
-		CK_OBJECT_HANDLE hFoundObject = CK_INVALID_HANDLE;
-		BOOL bSearchFailed = FALSE;
-		for (;;)
-		{
-			CK_OBJECT_HANDLE aCertList[32];
-			CK_ULONG iCertListSize = 0;
-			if (pFunctionList->C_FindObjects(hSession, aCertList, _countof(aCertList), &iCertListSize) != CKR_OK)
-			{
-				bSearchFailed = TRUE;
-				break;
-			}
-			if (iCertListSize == 0) break;
-			if (bReturnFirst)
-			{
-				hFoundObject = aCertList[0];
-				break;
-			}
-
-			for (CK_ULONG iCert = 0; iCert < iCertListSize; iCert++)
-			{
-				PCCERT_CONTEXT pCertContext = pkcs_get_cert_from_token(pFunctionList, hSession, aCertList[iCert], szLibrary);
-				if (pCertContext == NULL) continue;
-				BOOL bCertFound = cert_context_matches_sha1(pCertContext, pbThumb);
-				CertFreeCertificateContext(pCertContext);
-				if (bCertFound)
-				{
-					hFoundObject = aCertList[iCert];
-					break;
-				}
-			}
-			if (hFoundObject != CK_INVALID_HANDLE) break;
-		}
-
-		if (pFunctionList->C_FindObjectsFinal(hSession) == CKR_OK && !bSearchFailed && hFoundObject != CK_INVALID_HANDLE)
-		{
-			*phSession = hSession;
-			*phObject = hFoundObject;
-			free(pSlotList);
-			return;
-		}
-
-		pFunctionList->C_CloseSession(hSession);
-	}
-
-	free(pSlotList);
 }
 
 #endif // PUTTY_CAC

@@ -568,7 +568,8 @@ PVOID cert_prompt_pin(BOOL bWide)
 			WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, szPassword, -1,
 				szPasswordUtf8, iPasswordUtf8, NULL, NULL) == iPasswordUtf8)
 		{
-			szReturn = _strdup(szPasswordUtf8);
+			szReturn = szPasswordUtf8;
+			szPasswordUtf8 = NULL;
 		}
 		if (szPasswordUtf8 != NULL)
 		{
