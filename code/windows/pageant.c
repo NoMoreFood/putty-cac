@@ -452,12 +452,18 @@ void old_keyfile_warning(void)
 struct keylist_update_ctx {
     HDC hdc;
     int algbitswidth, algwidth, bitswidth, hashwidth;
+#ifdef PUTTY_CAC
+    int providerwidth;
+#endif
     bool enable_remove_controls;
     bool enable_reencrypt_controls;
 };
 
 struct keylist_display_data {
     strbuf *alg, *bits, *hash, *comment, *info;
+#ifdef PUTTY_CAC
+    const WCHAR *fido_selector;  /* UTF-16 text owned by the hash buffer. */
+#endif
 };
 
 static void keylist_update_callback(
@@ -521,15 +527,29 @@ static void keylist_update_callback(
 
     put_dataz(disp->comment, comment);
 #ifdef PUTTY_CAC
+    disp->fido_selector = NULL;
     if (key->ssh_version == 2 && pageant_ssh2_blob_is_provider(ptrlen_from_strbuf(key->blob))) {
-        char *subject = cert_subject_string(comment);
-        if (subject) {
-            strbuf_clear(disp->comment);
-            put_dataz(disp->comment, subject);
-            sfree(subject);
-        }
         strbuf_clear(disp->hash);
-        put_data(disp->hash, comment, cert_is_pkcspath(comment) ? strcspn(comment, "=") : strlen(comment));
+        int width;
+        if (cert_is_fidopath(comment) && put_mb_to_wc(disp->hash, CP_UTF8, comment, strlen(comment) + 1)) {
+            // The application label is the part of the selector after "FIDO:".
+            disp->fido_selector = (const WCHAR *)disp->hash->s;
+            const WCHAR *app = disp->fido_selector + IDEN_FIDO_SIZE;
+            width = LOWORD(GetTabbedTextExtentW(ctx->hdc, app, wcslen(app), 0, NULL));
+        } else {
+            char *subject = cert_subject_string(comment);
+            if (subject) {
+                strbuf_clear(disp->comment);
+                put_dataz(disp->comment, subject);
+                sfree(subject);
+            }
+
+            // Omit the library path from a PKCS selector.
+            size_t selector_len = cert_is_pkcspath(comment) ? strcspn(comment, "=") : strlen(comment);
+            put_data(disp->hash, comment, selector_len);
+            width = LOWORD(GetTabbedTextExtent(ctx->hdc, disp->comment->s, disp->comment->len, 0, NULL));
+        }
+        if (ctx->providerwidth < width) ctx->providerwidth = width;
     }
 #endif
 
@@ -543,6 +563,11 @@ static void keylist_update_callback(
         GetTextExtentPoint32(ctx->hdc, disp->alg->s, disp->alg->len, &sz);
         if (ctx->algbitswidth < sz.cx) ctx->algbitswidth = sz.cx;
     }
+#ifdef PUTTY_CAC
+    if (disp->fido_selector)
+        GetTextExtentPoint32W(ctx->hdc, disp->fido_selector, wcslen(disp->fido_selector), &sz);
+    else
+#endif
     GetTextExtentPoint32(ctx->hdc, disp->hash->s, disp->hash->len, &sz);
     if (ctx->hashwidth < sz.cx) ctx->hashwidth = sz.cx;
 
@@ -584,7 +609,7 @@ static void keylist_sync_x509(void)
         count = SendMessage(list, LB_GETSELITEMS, count, (LPARAM)selected);
 
     keylist_update();
-    for (int i = 0; i < count; i++)
+    for (int i = 0; selected && i < count; i++)
         SendMessage(list, LB_SETSEL, TRUE, selected[i]);
     sfree(selected);
     SendMessage(list, LB_SETANCHORINDEX, anchor, 0);
@@ -630,6 +655,7 @@ void keylist_update(void)
         ctx->hdc = GetDC(keylist);
         SelectObject(ctx->hdc, (HFONT)SendMessage(keylist, WM_GETFONT, 0, 0));
 #ifdef PUTTY_CAC
+        ctx->providerwidth = 0;
         keylist_x509 = cert_auth_x509_enabled(CERT_QUERY);
         EnableWindow(GetDlgItem(keylist, IDC_KEYLIST_CLIP_KEY),
                      pageant_count_ssh2_keys() > 0);
@@ -646,6 +672,11 @@ void keylist_update(void)
             colpos_hash = ctx->algbitswidth + gutter;
         colpos_bits = colpos_hash - ctx->bitswidth - gutter;
         colpos_comment = colpos_hash + ctx->hashwidth + gutter;
+#ifdef PUTTY_CAC
+        int width = colpos_comment + ctx->providerwidth + gutter;
+        SendDlgItemMessage(keylist, IDC_KEYLIST_LISTBOX, LB_SETHORIZONTALEXTENT,
+                           width < 1200 ? 1200 : width, 0);
+#endif
         assert(status == PAGEANT_ACTION_OK);
         assert(!errmsg);
 
@@ -798,7 +829,6 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
 
         keylist_update();
 #ifdef PUTTY_CAC
-        SendMessage(GetDlgItem(hwnd, IDC_KEYLIST_LISTBOX), LB_SETHORIZONTALEXTENT, 1200, 0);
         /* Command-line clients can change the format without taking focus. */
         SetTimer(hwnd, 1, 1000, NULL);
 #endif // PUTTY_CAC
@@ -890,6 +920,16 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
                            disp->bits->s, disp->bits->len, NULL);
             }
 
+#ifdef PUTTY_CAC
+            if (disp->fido_selector) {
+                const WCHAR *app = disp->fido_selector + IDEN_FIDO_SIZE;
+                ExtTextOutW(di->hDC, di->rcItem.left + r.right + colpos_hash,
+                            di->rcItem.top, ETO_CLIPPED, &di->rcItem,
+                            disp->fido_selector, wcslen(disp->fido_selector), NULL);
+                int x = di->rcItem.left + r.right + colpos_comment;
+                TabbedTextOutW(di->hDC, x, di->rcItem.top, app, wcslen(app), 0, NULL, x);
+            } else {
+#endif
             ExtTextOut(di->hDC, di->rcItem.left + r.right + colpos_hash,
                        di->rcItem.top, ETO_CLIPPED, &di->rcItem,
                        disp->hash->s, disp->hash->len, NULL);
@@ -905,6 +945,9 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
                           di->rcItem.top, sb->s, sb->len, 0, NULL, 0);
 
             strbuf_free(sb);
+#ifdef PUTTY_CAC
+            }
+#endif
 
             SetTextColor(di->hDC, oldfg);
             SetBkColor(di->hDC, oldbg);
