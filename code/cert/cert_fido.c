@@ -82,7 +82,7 @@ static HWND cert_fido_get_assertion_hwnd(VOID)
 	return GetDesktopWindow();
 }
 
-static DWORD cert_fido_wait_for_thread(HANDLE hThread)
+static void cert_fido_wait_for_thread(HANDLE hThread)
 {
 	// wait for thread to complete while dispatching messages
 	BOOL bQuit = FALSE;
@@ -103,12 +103,10 @@ static DWORD cert_fido_wait_for_thread(HANDLE hThread)
 		}
 	}
 
-	// wait for thread to complete
-	DWORD iExitCode;
-	GetExitCodeThread(hThread, &iExitCode);
+	// Keep the caller's stack parameters alive even if the message wait failed.
+	WaitForSingleObject(hThread, INFINITE);
 	CloseHandle(hThread);
 	if (bQuit) PostQuitMessage(iQuitCode);
-	return iExitCode;
 }
 
 static INIT_ONCE fido_webauthn_once = INIT_ONCE_STATIC_INIT;
@@ -144,14 +142,7 @@ DWORD WINAPI WebAuthNAuthenticatorGetAssertionThread(LPVOID lpParam)
 
 	pParams->hResult = WebAuthNAuthenticatorGetAssertion(pParams->hWnd, pParams->pwszRpId,
 		pParams->pWebAuthNClientData, pParams->pWebAuthNGetAssertionOptions, &pParams->ppWebAuthNAssertion);
-	if (pParams->hResult != S_OK)
-	{
-		ExitThread(1);
-		return FALSE;
-	}
-
-	ExitThread(0);
-	return TRUE;
+	return 0;
 }
 
 static const fido_algorithm_details_t fido_algorithms[] = {
@@ -534,8 +525,8 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	if (hThread == NULL) return NULL;
 
 	// wait for thread to complete while dispatching messages
-	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
-	if (iExitCode != 0 || pParams.ppWebAuthNAssertion == NULL)
+	cert_fido_wait_for_thread(hThread);
+	if (pParams.hResult != S_OK || !pParams.ppWebAuthNAssertion)
 	{
 		WCHAR szDbg[256];
 		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorGetAssertion failed: 0x%08lX (%ls)\n",
@@ -753,14 +744,7 @@ DWORD WINAPI WebAuthNAuthenticatorMakeCredentialThread(LPVOID lpParam)
 	pParams->hResult = WebAuthNAuthenticatorMakeCredential(pParams->hWnd, pParams->pRpInformation,
 		pParams->pUserInformation, pParams->pPubKeyCredParams, pParams->pWebAuthNClientData,
 		pParams->pWebAuthNMakeCredentialOptions, &pParams->ppWebAuthNCredentialAttestation);
-	if (pParams->hResult != S_OK)
-	{
-		ExitThread(1);
-		return FALSE;
-	}
-
-	ExitThread(0);
-	return TRUE;
+	return 0;
 }
 
 HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication,
@@ -860,8 +844,8 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 	if (hThread == NULL) return E_FAIL;
 
 	// wait for thread to complete while dispatching messages
-	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
-	if (iExitCode != 0)
+	cert_fido_wait_for_thread(hThread);
+	if (pParams.hResult != S_OK)
 	{
 		WCHAR szDbg[256];
 		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorMakeCredential failed: 0x%08lX (%ls)\n",
