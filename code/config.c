@@ -421,9 +421,18 @@ void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int eve
 				WCHAR sExe[MAX_PATH];
 				STARTUPINFOW si = { .cb = sizeof(si) };
 				PROCESS_INFORMATION pi = {0};
-				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
-					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-				ExitProcess(0);
+
+				// Keep the running instance available if its replacement cannot start.
+				DWORD length = GetModuleFileNameW(NULL, sExe, _countof(sExe));
+				if (length && length < _countof(sExe) &&
+					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+				{
+					CloseHandle(pi.hThread);
+					CloseHandle(pi.hProcess);
+					ExitProcess(0);
+				}
+				MessageBoxW(dlg->hwnd, L"Settings were exported. Restart PuTTY manually to use putty.dat.",
+					L"PuTTY-CAC", MB_OK | MB_ICONWARNING);
 			}
 		}
 		else
