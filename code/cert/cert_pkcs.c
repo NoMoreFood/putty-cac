@@ -333,6 +333,7 @@ BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDat
 	LPBYTE pLookupValue = NULL, pModulus = NULL;
 	BYTE pEncoded[4 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE];
 	CK_ULONG iLookupSize = 0;
+	CK_ULONG signatureCapacity;
 	CK_KEY_TYPE oType = 0;
 	CK_ATTRIBUTE_TYPE oAttribute = 0;
 	const cert_mldsa_params *mldsa = cert_mldsa_by_alg(userkey->key->vt);
@@ -344,6 +345,7 @@ BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDat
 		tSignMech.mechanism = CKM_ML_DSA;
 		oAttribute = CKA_VALUE;
 		iLookupSize = mldsa->public_len;
+		signatureCapacity = mldsa->signature_len;
 		pLookupValue = key->public_key->u;
 	}
 	else if (cert_keyalg_is_ecdsa(userkey->key->vt))
@@ -357,6 +359,7 @@ BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDat
 		size_t iKeySize = ec->curve->fieldBytes;
 		BYTE pPoint[1 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE] = { 0x04 };
 		if (iKeySize > PKCS_MAX_ECDSA_COORDINATE_SIZE) return NULL;
+		signatureCapacity = 2 * iKeySize;
 		mp_int *x, *y;
 		ecc_weierstrass_get_affine(ec->publicKey, &x, &y);
 		for (size_t i = 0; i < iKeySize; i++)
@@ -382,6 +385,7 @@ BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDat
 		oAttribute = CKA_MODULUS;
 		struct RSAKey * rsa = container_of(userkey->key, struct RSAKey, sshk);
 		iLookupSize = rsa->bytes;
+		signatureCapacity = rsa->bytes;
 		pModulus = malloc(iLookupSize);
 		if (!pModulus) return NULL;
 		for (int i = 0; i < iLookupSize; i++)
@@ -482,14 +486,17 @@ BYTE *cert_pkcs_sign(struct ssh2_userkey *userkey, LPCBYTE pDataToSign, int iDat
 	if (iResult == CKR_OK && bAlwaysAuthenticate)
 		iResult = pkcs_login(&token, userkey->comment, CKU_CONTEXT_SPECIFIC);
 
+	// All supported mechanisms have a fixed signature capacity determined by the public key.
 	CK_BYTE_PTR pSignature = NULL;
 	CK_ULONG iSignatureLen = 0;
+	if (iResult == CKR_OK)
+	{
+		iSignatureLen = signatureCapacity;
+		pSignature = snewn(signatureCapacity, CK_BYTE);
+		iResult = pFunctionList->C_Sign(hSession, input, inputLen, pSignature, &iSignatureLen);
+	}
 
-	if (iResult != CKR_OK ||
-		(iResult = pFunctionList->C_Sign(hSession, input, inputLen, NULL, &iSignatureLen)) != CKR_OK ||
-		(mldsa && iSignatureLen != mldsa->signature_len) ||
-		(iResult = pFunctionList->C_Sign(hSession, input, inputLen,
-			pSignature = snewn(iSignatureLen, CK_BYTE), &iSignatureLen)) != CKR_OK)
+	if (iResult != CKR_OK || !iSignatureLen || iSignatureLen > signatureCapacity)
 	{
 		// Let the SSH client or agent report ML-DSA failures without opening a modal dialog.
 		if (!mldsa && iResult != CKR_CANCEL)
