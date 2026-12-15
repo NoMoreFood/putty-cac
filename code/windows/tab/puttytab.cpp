@@ -2777,7 +2777,9 @@ class App
     void OpenClickedUrls()
     {
         // A second press can turn a link click into a word or line selection.
-        while (!urlClicks_.empty() && GetTickCount() - urlClicks_.front().time > GetDoubleClickTime())
+        // Compare in the same unsigned 32-bit time domain as the mouse hook.
+        while (!urlClicks_.empty() &&
+            static_cast<DWORD>(GetTickCount64()) - urlClicks_.front().time > GetDoubleClickTime())
         {
             UrlClick click = std::move(urlClicks_.front());
             urlClicks_.pop_front();
