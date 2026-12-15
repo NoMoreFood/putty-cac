@@ -651,11 +651,7 @@ class TerminalSearch
             rectangles.push_back({left, top, left + cell.width * scale * reader.seat.font_width,
                 top + reader.seat.font_height});
         }
-        if (rectangles.empty()) { HideHighlight(); return; }
-        Terminal current{};
-        if (!reader.Read(reader.seat.term, &current, sizeof(current)) || current.rows != reader.view.rows ||
-            current.cols != reader.view.cols || current.disptop != reader.view.disptop ||
-            current.disptext != reader.view.disptext)
+        if (rectangles.empty() || !reader.DisplayUnchanged())
         {
             HideHighlight();
             return;

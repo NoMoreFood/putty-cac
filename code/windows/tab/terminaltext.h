@@ -225,6 +225,16 @@ class Reader
             current.cols == view.cols && current.screen == view.screen && current.alt_which == view.alt_which;
     }
 
+    bool DisplayUnchanged()
+    {
+        // Discard screen coordinates if the displayed grid moved or changed during the read.
+        auto current = std::make_unique<Terminal>();
+        if (!Read(seat.term, current.get(), sizeof(*current))) return false;
+
+        return current->rows == view.rows && current->cols == view.cols &&
+            current->disptop == view.disptop && current->disptext == view.disptext;
+    }
+
     bool Plain(const void *address, std::vector<std::wstring> &glyphs, unsigned short &attributes,
         const termchar *source = nullptr)
     {

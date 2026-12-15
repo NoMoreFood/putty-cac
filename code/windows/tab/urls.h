@@ -129,10 +129,7 @@ inline std::wstring AtPoint(HWND terminal, POINT point)
     }
 
     // Discard a snapshot if the terminal grid changed while it was being read.
-    Terminal current{};
-    if (clicked == std::wstring::npos || !reader.Read(seat.term, &current, sizeof(current)) ||
-        current.rows != view.rows || current.cols != view.cols || current.disptop != view.disptop ||
-        current.disptext != view.disptext) return {};
+    if (clicked == std::wstring::npos || !reader.DisplayUnchanged()) return {};
     return Find(text, clicked, !wrapped);
 }
 }
