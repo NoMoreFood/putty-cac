@@ -700,10 +700,12 @@ HCERTSTORE cert_fido_get_cert_store()
 	{
 		DWORD iPublicKeyBufferSize = sizeof(tPublicKey);
 		DWORD iApplicationIdSize = _countof(sApplicationId);
+		DWORD type;
 		LSTATUS status = RegEnumValueW(hEnumKey, iIndex, sApplicationId, &iApplicationIdSize,
-			NULL, NULL, (PBYTE)&tPublicKey, &iPublicKeyBufferSize);
+			NULL, &type, (PBYTE)&tPublicKey, &iPublicKeyBufferSize);
 		if (status == ERROR_MORE_DATA) continue;
 		if (status != ERROR_SUCCESS) break;
+		if (type != REG_BINARY || !iApplicationIdSize) continue;
 
 		PCCERT_CONTEXT pCertContext = NULL;
 		if (cert_fido_get_cert(&tPublicKey.tHeader, iPublicKeyBufferSize, sApplicationId, &pCertContext) == TRUE)

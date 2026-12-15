@@ -121,53 +121,60 @@ BOOL cert_context_matches_sha1(PCCERT_CONTEXT pCertContext,
 		memcmp(pbThumb, pbContextThumb, SHA1_BINARY_SIZE) == 0;
 }
 
+static BOOL cert_read_string_property(PCCERT_CONTEXT cert, DWORD property, WCHAR *text, DWORD bytes)
+{
+	// Provider selectors require a nonempty, null-terminated UTF-16 string.
+	if (!CertGetCertificateContextProperty(cert, property, text, &bytes))
+		return FALSE;
+	if (bytes < 2 * sizeof(WCHAR) || bytes % sizeof(WCHAR) != 0)
+		return FALSE;
+
+	DWORD length = bytes / sizeof(WCHAR);
+	return text[0] != L'\0' && text[length - 1] == L'\0';
+}
+
 LPSTR cert_get_cert_thumbprint(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 {
 	// sanity check
 	if (szIden == NULL || pCertContext == NULL) return NULL;
 
-	BYTE pbThumbBinary[SHA1_BINARY_SIZE];
-	DWORD cbThumbBinary = SHA1_BINARY_SIZE;
-	if (CertGetCertificateContextProperty(pCertContext, CERT_HASH_PROP_ID, pbThumbBinary, &cbThumbBinary) == FALSE)
+	// FIDO selectors carry a UTF-8 application name instead of a certificate hash.
+	if (cert_is_fidopath(szIden))
 	{
+		WCHAR app[FIDO_MAX_APPID_LEN];
+		if (!cert_read_string_property(pCertContext, CERT_FRIENDLY_NAME_PROP_ID, app, sizeof(app)))
+			return NULL;
+
+		char *name = encode_wide_string_as_utf8(app);
+		char *selector = dupcat(IDEN_FIDO, name);
+		sfree(name);
+		return selector;
+	}
+
+	// CAPI and PKCS selectors identify the certificate by its SHA-1 thumbprint.
+	BYTE thumb[SHA1_BINARY_SIZE];
+	DWORD size = sizeof(thumb);
+	if (!CertGetCertificateContextProperty(pCertContext, CERT_HASH_PROP_ID, thumb, &size) ||
+		size != sizeof(thumb))
 		return NULL;
-	}
 
-	CHAR szThumbHex[SHA1_HEX_SIZE + 1];
-	DWORD iThumbHexSize = _countof(szThumbHex);
-	CryptBinaryToStringA(pbThumbBinary, cbThumbBinary,
-		CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF, szThumbHex, &iThumbHexSize);
+	char hex[SHA1_HEX_SIZE + 1];
+	DWORD chars = _countof(hex);
+	if (!CryptBinaryToStringA(thumb, size, CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF, hex, &chars))
+		return NULL;
 
-	LPSTR szThumb = NULL;
-	if (cert_is_capipath(szIden))
-	{
-		szThumb = dupprintf("CAPI:%s", szThumbHex);
-	}
-	else if (cert_is_pkcspath((LPSTR)szIden))
-	{
-		// retrieve the pkcs library that was stashed in the custom cert property
-		WCHAR szFileName[MAX_PATH + 1];
-		DWORD cbFileName = sizeof(szFileName);
-		if (CertGetCertificateContextProperty(pCertContext, CERT_PVK_FILE_PROP_ID, szFileName, &cbFileName) == TRUE)
-		{
-			szThumb = dupprintf("PKCS:%s=%S", szThumbHex, szFileName);
-		}
-	}
-	else if (cert_is_fidopath(szIden))
-	{
-		// retrieve the application id that was stashed in the custom cert property
-		LPWSTR szCertData = NULL;
-		DWORD iAppIdSize = 1000;
-		CertGetCertificateContextProperty(pCertContext, CERT_FRIENDLY_NAME_PROP_ID, NULL, &iAppIdSize);
-		if (iAppIdSize > 0 && (szCertData = malloc(iAppIdSize)) && CertGetCertificateContextProperty(
-			pCertContext, CERT_FRIENDLY_NAME_PROP_ID, szCertData, &iAppIdSize) == TRUE)
-		{
-			szThumb = dupprintf("FIDO:%S", szCertData);
-		}
-		free(szCertData);
-	}
+	if (cert_is_capipath(szIden)) return dupcat(IDEN_CAPI, hex);
+	if (!cert_is_pkcspath(szIden)) return NULL;
 
-	return szThumb;
+	// Retrieve the PKCS library stored with the certificate.
+	WCHAR path[MAX_PATH + 1];
+	if (!cert_read_string_property(pCertContext, CERT_PVK_FILE_PROP_ID, path, sizeof(path)))
+		return NULL;
+
+	char *library = dup_wc_to_mb(CP_ACP, path, "");
+	char *selector = dupcat(IDEN_PKCS, hex, "=", library);
+	sfree(library);
+	return selector;
 }
 
 PCCERT_CONTEXT cert_select_certificate(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt)
@@ -242,7 +249,7 @@ LPSTR cert_prompt(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt)
 {
 	PCCERT_CONTEXT cert = cert_select_certificate(szIden, bAutoSelect, sCustomPrompt);
 	if (!cert) return NULL;
-	LPSTR selector = cert_get_cert_thumbprint(IDEN_PREFIX(szIden), cert);
+	LPSTR selector = cert_get_cert_thumbprint(szIden, cert);
 	CertFreeCertificateContext(cert);
 	return selector;
 }
@@ -507,34 +514,38 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 
 int cert_all_certs(LPSTR** pszCert)
 {
-	// get a handle to the cert store
-	LPCSTR sStoreType[2] = { IDEN_CAPI, IDEN_FIDO };
-	HCERTSTORE hCertStore[2] =
-	{
-			cert_capi_get_cert_store(),
-			cert_fido_get_cert_store()
+	// Pair each store with the provider that interprets its certificate properties.
+	const struct {
+		LPCSTR provider;
+		HCERTSTORE store;
+	} sources[] = {
+		{ IDEN_CAPI, cert_capi_get_cert_store() },
+		{ IDEN_FIDO, cert_fido_get_cert_store() }
 	};
 
-	// find certificates matching our criteria
-	size_t iCertNum = 0;
-	for (int iStore = 0; iStore < _countof(hCertStore); iStore++)
+	// Find certificates matching our criteria.
+	size_t count = 0, capacity = 0;
+	for (size_t i = 0; i < _countof(sources); i++)
 	{
-		PCCERT_CONTEXT pCertContext = NULL;
-		while ((pCertContext = CertEnumCertificatesInStore(hCertStore[iStore], pCertContext)) != NULL)
+		HCERTSTORE store = sources[i].store;
+		if (!store) continue;
+
+		PCCERT_CONTEXT cert = NULL;
+		while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
 		{
-			// ignore invalid certs based on settings
-			if (!cert_check_valid(sStoreType[iStore], pCertContext)) continue;
+			// Ignore invalid certificates based on settings.
+			if (!cert_check_valid(sources[i].provider, cert)) continue;
 
-			// count cert and [re]allocate the return string array
-			*pszCert = snrealloc(*pszCert, iCertNum + 1, sizeof(LPSTR));
-			(*pszCert)[iCertNum++] = cert_get_cert_thumbprint(sStoreType[iStore], pCertContext);
+			LPSTR selector = cert_get_cert_thumbprint(sources[i].provider, cert);
+			if (!selector) continue;
+
+			sgrowarray(*pszCert, capacity, count);
+			(*pszCert)[count++] = selector;
 		}
-
-		// cleanup and return
-		CertCloseStore(hCertStore[iStore], 0);
+		CertCloseStore(store, 0);
 	}
 
-	return (int)iCertNum;
+	return (int)count;
 }
 
 PVOID cert_prompt_pin(BOOL bWide)
