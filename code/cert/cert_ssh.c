@@ -676,10 +676,11 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	LPCSTR szCert, PCERT_CONTEXT pCertContext, HCERTSTORE hCertStore,
 	BOOL bAttemptX509)
 {
-	struct ssh2_userkey* pUserKey = NULL;
+	ssh_key *publicKey = NULL;
+
 	/* FIDO certificates are synthetic containers, not RFC 6187 identities. */
-	bAttemptX509 = bAttemptX509 && !cert_is_fidopath(szCert);
-	bAttemptX509 = bAttemptX509 && pCertContext->pCertInfo->dwVersion == CERT_V3 &&
+	BOOL fido = cert_is_fidopath(szCert);
+	bAttemptX509 = bAttemptX509 && !fido && pCertContext->pCertInfo->dwVersion == CERT_V3 &&
 		cert_check_x509_usage(pCertContext, NULL);
 
 	// get a convenience pointer to the algorithm identifier
@@ -694,10 +695,8 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	{
 		DWORD cbPublicKeyBlob = 0;
 		LPBYTE pbPublicKeyBlob = NULL;
-		if (CryptDecodeObject(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
-			pPubKey->cbData, 0, NULL, &cbPublicKeyBlob) != FALSE && cbPublicKeyBlob != 0 &&
-			CryptDecodeObject(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
-				pPubKey->cbData, 0, pbPublicKeyBlob = malloc(cbPublicKeyBlob), &cbPublicKeyBlob) != FALSE)
+		if (CryptDecodeObjectEx(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
+			pPubKey->cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &pbPublicKeyBlob, &cbPublicKeyBlob))
 		{
 			unsigned char* pCertData = NULL;
 			size_t iCertDataLen = 0;
@@ -714,58 +713,43 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 				xkey = snew(struct x509_ssh_rsa_key);
 				*xkey = (struct x509_ssh_rsa_key){0};
 				rsa = &xkey->rsa;
-				rsa->sshk.vt = find_pubkey_alg("x509v3-ssh-rsa");
+				rsa->sshk.vt = &ssh_x509v3_ssh_rsa;
 				xkey->cert_data = pCertData;
 				xkey->cert_len = iCertDataLen;
 			} else {
 				rsa = snew(struct RSAKey);
 				*rsa = (struct RSAKey){0};
-				rsa->sshk.vt = find_pubkey_alg("ssh-rsa");
+				rsa->sshk.vt = &ssh_rsa;
 			}
 
 			RSAPUBKEY* pPublicKey = (RSAPUBKEY*)(pbPublicKeyBlob + sizeof(BLOBHEADER));
 			rsa->bits = pPublicKey->bitlen;
 			rsa->bytes = pPublicKey->bitlen / 8;
 			rsa->exponent = mp_from_integer(pPublicKey->pubexp);
-			cert_reverse_array((BYTE*)(pPublicKey)+sizeof(RSAPUBKEY), rsa->bytes);
-			rsa->modulus = mp_from_bytes_be(make_ptrlen((BYTE*)(pPublicKey)+sizeof(RSAPUBKEY), rsa->bytes));
+			rsa->modulus = mp_from_bytes_le(make_ptrlen(pPublicKey + 1, rsa->bytes));
 			rsa->comment = dupstr(szCert);
-			/* Provider-backed keys have no exportable private components. */
-			rsa->private_exponent = NULL;
-			rsa->p = NULL;
-			rsa->q = NULL;
-			rsa->iqmp = NULL;
 
-			// fill out the user key
-			pUserKey = snew(struct ssh2_userkey);
-			pUserKey->key = &rsa->sshk;
-			pUserKey->comment = dupstr(szCert);
+			publicKey = &rsa->sshk;
 		}
 
-		if (pbPublicKeyBlob != NULL) free(pbPublicKeyBlob);
+		LocalFree(pbPublicKeyBlob);
 	}
 
 	// Handle EDDSA Keys
-	else if (cert_is_fidopath(szCert) && strcmp(sAlgoId, szOID_ECC_PUBLIC_KEY) == 0 && strcmp(sSigAlgId, szOID_ED25519) == 0)
+	else if (fido && !strcmp(sAlgoId, szOID_ECC_PUBLIC_KEY) && !strcmp(sSigAlgId, szOID_ED25519))
 	{
-		int iKeyLength = 256;
 		const int iKeyBytes = 32;
-		if (pPubKey->cbData < 1 + 2 * iKeyBytes || pPubKey->pbData[0] != 0x04) return NULL;
+		if (pPubKey->cbData != 1 + 2 * iKeyBytes || pPubKey->pbData[0] != 0x04) return NULL;
 		LPBYTE pPubKeyData = &pPubKey->pbData[1];
 
-		// create eddsa struture to hold our key params
-		struct eddsa_key* ec = snew(struct eddsa_key);
+		// FIDO stores the Ed25519 encoding in the first coordinate of a synthetic certificate.
+		const struct ec_curve *curve;
+		const ssh_keyalg *alg;
+		if (!ec_ed_alg_and_curve_by_bits(256, &curve, &alg)) return NULL;
+		struct eddsa_key *ec = snew(struct eddsa_key);
 		*ec = (struct eddsa_key){0};
-		ec_ed_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &(ec->sshk.vt));
-		/* The FIDO provider performs signing; no private scalar is exportable. */
-		ec->privateKey = NULL;
-
-		// translate v-tables for fido keys
-		if (cert_is_fidopath(szCert))
-		{
-			if (ec->sshk.vt == &ssh_ecdsa_ed25519) ec->sshk.vt = &ssh_ecdsa_ed25519_sk;
-			ec->appid = dupstr(IDEN_SPLIT(szCert));
-		}
+		ec->curve = curve;
+		ec->sshk.vt = &ssh_ecdsa_ed25519_sk;
 
 		// calculate public key
 		mp_int* y = mp_from_bytes_le(make_ptrlen(pPubKeyData, iKeyBytes));
@@ -773,11 +757,14 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 		mp_set_bit(y, ec->curve->fieldBytes * 8 - 1, 0);
 		ec->publicKey = ecc_edwards_point_new_from_y(ec->curve->e.ec, y, desired_x_parity);
 		mp_free(y);
+		if (!ec->publicKey)
+		{
+			sfree(ec);
+			return NULL;
+		}
+		ec->appid = dupstr(IDEN_SPLIT(szCert));
 
-		// fill out the user key
-		pUserKey = snew(struct ssh2_userkey);
-		pUserKey->key = &ec->sshk;
-		pUserKey->comment = dupstr(szCert);
+		publicKey = &ec->sshk;
 	}
 
 	// Handle ECDSA Keys
@@ -785,41 +772,45 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	{
 		// Validate the SPKI and select the exact named NIST curve.
 		BCRYPT_KEY_HANDLE hBCryptKey = NULL;
-		if (CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, _ADDRESSOF(pCertContext->pCertInfo->SubjectPublicKeyInfo), 0, NULL, &hBCryptKey) == FALSE) return NULL;
+		if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING,
+			&pCertContext->pCertInfo->SubjectPublicKeyInfo, 0, NULL, &hBCryptKey))
+			return NULL;
 		BCryptDestroyKey(hBCryptKey);
 
-		LPCSTR sX509Alg = NULL;
-		LPCBYTE pEncodedPoint = NULL;
-		size_t iEncodedPointLen = 0;
-		DWORD iKeyLength = 0;
-		if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp256", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
+		// An uncompressed point has a one-byte prefix and two fixed-width coordinates.
+		DWORD iKeyLength;
+		const ssh_keyalg *x509Alg, *fidoAlg;
+		switch (pPubKey->cbData)
 		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp256";
+		case 1 + 2 * 32:
 			iKeyLength = 256;
-		}
-		else if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp384", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
-		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp384";
+			x509Alg = &ssh_x509v3_ecdsa_nistp256;
+			fidoAlg = &ssh_ecdsa_nistp256_sk;
+			break;
+		case 1 + 2 * 48:
 			iKeyLength = 384;
-		}
-		else if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp521", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
-		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp521";
+			x509Alg = &ssh_x509v3_ecdsa_nistp384;
+			fidoAlg = &ssh_ecdsa_nistp384_sk;
+			break;
+		case 1 + 2 * 66:
 			iKeyLength = 521;
-		}
-		else
-		{
+			x509Alg = &ssh_x509v3_ecdsa_nistp521;
+			fidoAlg = &ssh_ecdsa_nistp521_sk;
+			break;
+		default:
 			return NULL;
 		}
 
-		const size_t iKeyBytes = (iKeyLength + 7) / 8;
-		if (iEncodedPointLen != 1 + 2 * iKeyBytes || pEncodedPoint[0] != 0x04)
-		{
+		// Check the named curve OID against the length of the uncompressed point.
+		LPCBYTE pEncodedPoint;
+		size_t iEncodedPointLen;
+		if (!cert_x509_ecdsa_public_key(x509Alg->ssh_id, pCertContext->pbCertEncoded,
+			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
 			return NULL;
-		}
+		if (iEncodedPointLen != pPubKey->cbData || pEncodedPoint[0] != 0x04)
+			return NULL;
+
+		const size_t iKeyBytes = (iKeyLength + 7) / 8;
 
 		unsigned char* pCertData = NULL;
 		size_t iCertDataLen = 0;
@@ -828,74 +819,60 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 			bAttemptX509 = FALSE;
 		}
 
-		struct ecdsa_key* ec;
-		struct x509_ssh_ecdsa_key* xkey = NULL;
-		if (bAttemptX509) {
-			xkey = snew(struct x509_ssh_ecdsa_key);
-			*xkey = (struct x509_ssh_ecdsa_key){0};
-			ec = &xkey->ecdsa;
-			ec->sshk.vt = find_pubkey_alg(sX509Alg);
-			const ssh_keyalg *dummy_alg;
-			ec_nist_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &dummy_alg);
-			xkey->cert_data = pCertData;
-			xkey->cert_len = iCertDataLen;
-		} else {
-			ec = snew(struct ecdsa_key);
-			*ec = (struct ecdsa_key){0};
-			ec_nist_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &(ec->sshk.vt));
-		}
-		if (ec->sshk.vt == NULL) {
-			if (xkey) {
-				sfree(xkey->cert_data);
-				sfree(xkey);
-			} else {
-				sfree(ec);
-			}
+		// Validate the public point before allocating its provider-specific wrapper.
+		const struct ec_curve *curve;
+		const ssh_keyalg *alg;
+		if (!ec_nist_alg_and_curve_by_bits(iKeyLength, &curve, &alg))
+		{
+			sfree(pCertData);
 			return NULL;
 		}
-		/* CAPI/PKCS/FIDO providers do not expose the private scalar. */
-		ec->privateKey = NULL;
-
-		// translate v-tables for fido keys
-		if (cert_is_fidopath(szCert))
-		{
-			if (ec->sshk.vt == &ssh_ecdsa_nistp256) ec->sshk.vt = &ssh_ecdsa_nistp256_sk;
-			if (ec->sshk.vt == &ssh_ecdsa_nistp384) ec->sshk.vt = &ssh_ecdsa_nistp384_sk;
-			if (ec->sshk.vt == &ssh_ecdsa_nistp521) ec->sshk.vt = &ssh_ecdsa_nistp521_sk;
-			ec->appid = dupstr(IDEN_SPLIT(szCert));
-		}
-
-		// calculate public key
-		LPCBYTE pPubKeyData = pEncodedPoint + 1;
-		mp_int* x = mp_from_bytes_be(make_ptrlen(pPubKeyData, iKeyBytes));
-		mp_int* y = mp_from_bytes_be(make_ptrlen(pPubKeyData + iKeyBytes, iKeyBytes));
-		ec->publicKey = ecc_weierstrass_point_new(ec->curve->w.wc, x, y);
+		mp_int *x = mp_from_bytes_be(make_ptrlen(pEncodedPoint + 1, iKeyBytes));
+		mp_int *y = mp_from_bytes_be(make_ptrlen(pEncodedPoint + 1 + iKeyBytes, iKeyBytes));
+		WeierstrassPoint *point = ecc_weierstrass_point_new(curve->w.wc, x, y);
 		mp_free(x);
 		mp_free(y);
-		if (ec->publicKey == NULL || !ecc_weierstrass_point_valid(ec->publicKey))
+		if (!point || !ecc_weierstrass_point_valid(point))
 		{
-			if (ec->publicKey != NULL)
-				ecc_weierstrass_point_free(ec->publicKey);
-			if (xkey) {
-				sfree(xkey->cert_data);
-				sfree(xkey);
-			} else {
-				sfree(ec);
-			}
+			if (point) ecc_weierstrass_point_free(point);
+			sfree(pCertData);
 			return NULL;
 		}
 
-		// fill out the user key
-		pUserKey = snew(struct ssh2_userkey);
-		pUserKey->key = &ec->sshk;
-		pUserKey->comment = dupstr(szCert);
+		struct ecdsa_key *ec;
+		if (bAttemptX509)
+		{
+			struct x509_ssh_ecdsa_key *xkey = snew(struct x509_ssh_ecdsa_key);
+			xkey->cert_data = pCertData;
+			xkey->cert_len = iCertDataLen;
+			ec = &xkey->ecdsa;
+			alg = x509Alg;
+		}
+		else
+		{
+			ec = snew(struct ecdsa_key);
+			if (fido) alg = fidoAlg;
+		}
+
+		*ec = (struct ecdsa_key){0};
+		ec->sshk.vt = alg;
+		ec->curve = curve;
+		ec->publicKey = point;
+		if (fido) ec->appid = dupstr(IDEN_SPLIT(szCert));
+
+		publicKey = &ec->sshk;
 	}
-	else if (!cert_is_fidopath(szCert))
+	else if (!fido)
 	{
 		return cert_mldsa_load(szCert, pCertContext, hCertStore, bAttemptX509);
 	}
 
-	return pUserKey;
+	if (!publicKey) return NULL;
+
+	struct ssh2_userkey *userkey = snew(struct ssh2_userkey);
+	userkey->key = publicKey;
+	userkey->comment = dupstr(szCert);
+	return userkey;
 }
 
 struct ssh2_userkey* cert_load_key_with_x509(
