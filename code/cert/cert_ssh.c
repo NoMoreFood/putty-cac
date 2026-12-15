@@ -1388,12 +1388,6 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		strbuf_free(pRawSigWrapped);
 		mp_free(r);
 		mp_free(s);
-
-		if (cert_is_fidopath(userkey->comment))
-		{
-			put_byte(pSignature, iFlags);
-			put_uint32(pSignature, iCounter);
-		}
 	}
 	else if (mldsa || userkey->key->vt == &ssh_ecdsa_ed25519_sk)
 	{
@@ -1405,13 +1399,6 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		}
 		put_stringz(pSignature, sHashAlgName);
 		put_string(pSignature, pRawSig, iRawSigLen);
-
-		// Security-key assertions also include authenticator flags and a counter.
-		if (cert_is_fidopath(userkey->comment))
-		{
-			put_byte(pSignature, iFlags);
-			put_uint32(pSignature, iCounter);
-		}
 	}
 	else if (cert_keyalg_is_rsa(userkey->key->vt))
 	{
@@ -1448,7 +1435,12 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		return FALSE;
 	}
 
-	// cleanup
+	// Security-key assertions also include authenticator flags and a counter.
+	if (cert_is_fidopath(userkey->comment))
+	{
+		put_byte(pSignature, iFlags);
+		put_uint32(pSignature, iCounter);
+	}
 	sfree(pRawSig);
 	return TRUE;
 }
