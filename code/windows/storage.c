@@ -9,6 +9,10 @@
 #include <assert.h>
 #include "putty.h"
 #include "storage.h"
+#ifdef PUTTY_CAC
+#include "cert/cert_common.h"
+#include "cert/cert_fido.h"
+#endif
 
 #include <shlobj.h>
 #ifndef CSIDL_APPDATA
@@ -56,8 +60,28 @@ settings_w *open_settings_w(const char *sessionname, char **errmsg)
     return handle;
 }
 
+#ifdef PUTTY_CAC
+// Both settings can hold a FIDO application, whose exact UTF-8 bytes identify the key.
+static const wchar_t *provider_setting_name(const char *key)
+{
+    if (!strcmp(key, "CAPICertID")) return L"CAPICertID";
+    if (!strcmp(key, "PublicKeyFile")) return L"PublicKeyFile";
+    return NULL;
+}
+#endif
+
 void write_setting_s(settings_w *handle, const char *key, const char *value)
 {
+#ifdef PUTTY_CAC
+    const wchar_t *name = provider_setting_name(key);
+    if (handle && name && cert_is_fidopath(value)) {
+        wchar_t *wide = decode_utf8_to_wide_string(value);
+        RegSetValueExW(handle->sesskey, name, 0, REG_SZ,
+                       (const BYTE *)wide, (wcslen(wide) + 1) * sizeof(wchar_t));
+        sfree(wide);
+        return;
+    }
+#endif
     if (handle)
         put_reg_sz(handle->sesskey, key, value);
 }
@@ -100,6 +124,16 @@ char *read_setting_s(settings_r *handle, const char *key)
 {
     if (!handle)
         return NULL;
+#ifdef PUTTY_CAC
+    const wchar_t *name = provider_setting_name(key);
+    if (name) {
+        wchar_t selector[sizeof(IDEN_FIDO) + FIDO_MAX_APPID_LEN] = {0};
+        DWORD size = sizeof(selector) - sizeof(wchar_t);
+        if (RegGetValueW(handle->sesskey, NULL, name, RRF_RT_REG_SZ, NULL, selector, &size) == ERROR_SUCCESS &&
+            !_wcsnicmp(selector, L"" IDEN_FIDO, IDEN_FIDO_SIZE))
+            return encode_wide_string_as_utf8(selector);
+    }
+#endif
     return get_reg_sz(handle->sesskey, key);
 }
 

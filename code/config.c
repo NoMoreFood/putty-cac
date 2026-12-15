@@ -139,7 +139,9 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
 	{
 		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
+		int index = dlg_listbox_index(fidod->fido_algo_combobox, dlg);
+		if (index < 0 || index >= _countof(szAlgTable)) return;
+		const char* szAlgId = szAlgTable[index];
 		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
 			MessageBoxW(NULL, L"PuTTY CAC supports selected algorithm but most security tokens " \
 				L"do not. As a result, key creation may fail or you may see repeated, unresolvable PIN prompts " \
@@ -147,7 +149,7 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 				L"FIDO Key Type Warning", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
 
 		// display name
-		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
+		char* szDisplayName = dlg_editbox_get_utf8(fidod->fido_display_text, dlg);
 		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
 			MessageBoxW(NULL, L"The value provided for display name is not valid. " \
 				L"This value cannot be blank. " \
@@ -158,8 +160,8 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		}
 
 		// sanity check on parameters
-		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
-		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
+		char* szAppId = dlg_editbox_get_utf8(fidod->fido_app_text, dlg);
+		if (szAppId == NULL || !strstartswith(szAppId, "ssh:"))
 		{
 			MessageBoxW(NULL, L"The value provided for application name is not valid. " \
 				L"This value must begin for 'ssh:' for compatibility reasons. " \

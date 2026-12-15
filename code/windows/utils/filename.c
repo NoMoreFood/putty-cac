@@ -5,11 +5,22 @@
 #include <wchar.h>
 
 #include "putty.h"
+#ifdef PUTTY_CAC
+#include "cert/cert_common.h"
+#endif
 
 Filename *filename_from_str(const char *str)
 {
     Filename *fn = snew(Filename);
     fn->cpath = dupstr(str);
+#ifdef PUTTY_CAC
+    // FIDO application names identify the key by their exact UTF-8 bytes.
+    if (cert_is_fidopath(str)) {
+        fn->wpath = decode_utf8_to_wide_string(str);
+        fn->utf8path = dupstr(str);
+        return fn;
+    }
+#endif
     fn->wpath = dup_mb_to_wc(DEFAULT_CODEPAGE, fn->cpath);
     fn->utf8path = encode_wide_string_as_utf8(fn->wpath);
     return fn;
@@ -19,6 +30,13 @@ Filename *filename_from_wstr(const wchar_t *str)
 {
     Filename *fn = snew(Filename);
     fn->wpath = dupwcs(str);
+#ifdef PUTTY_CAC
+    if (!_wcsnicmp(str, L"" IDEN_FIDO, IDEN_FIDO_SIZE)) {
+        fn->utf8path = encode_wide_string_as_utf8(str);
+        fn->cpath = dupstr(fn->utf8path);
+        return fn;
+    }
+#endif
     fn->cpath = dup_wc_to_mb(DEFAULT_CODEPAGE, fn->wpath, "?");
     fn->utf8path = encode_wide_string_as_utf8(fn->wpath);
     return fn;
@@ -26,6 +44,10 @@ Filename *filename_from_wstr(const wchar_t *str)
 
 Filename *filename_from_utf8(const char *ustr)
 {
+#ifdef PUTTY_CAC
+    if (cert_is_fidopath(ustr))
+        return filename_from_str(ustr);
+#endif
     Filename *fn = snew(Filename);
     fn->utf8path = dupstr(ustr);
     fn->wpath = decode_utf8_to_wide_string(fn->utf8path);

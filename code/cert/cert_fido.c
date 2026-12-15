@@ -466,10 +466,11 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	// sanity check for webauthn support
 	if (!LoadDelayLoadedLibaries()) return NULL;
 
-	//  convert to unicode 
-	LPSTR szAppId = &userkey->comment[IDEN_FIDO_SIZE];
-	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN] = L"";
-	if (MultiByteToWideChar(CP_UTF8, 0, szAppId, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return NULL;
+	// Resolve the exact application whose public key was offered.
+	LPCSTR szAppId = userkey->comment + IDEN_FIDO_SIZE;
+	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
+	if (!*szAppId || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szAppId, -1,
+		szAppIdUnicode, _countof(szAppIdUnicode))) return NULL;
 
 	//  determine with algorithm to sign with 
 	const fido_algorithm_details_t* pAlgorithm = cert_fido_lookup_algorithm(sHashAlgName);
@@ -650,12 +651,11 @@ void cert_fido_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* p
 	*ppCertCtx = NULL;
 	*phStore = NULL;
 
-	// split on the hint symbol to get the appid
-	LPSTR sApplicationId = IDEN_SPLIT(szCert);
-
-	// convert to unicode in order to 
-	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN] = L"";
-	if (MultiByteToWideChar(CP_UTF8, 0, sApplicationId, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return;
+	// Reject malformed application names instead of looking up a replacement character.
+	LPCSTR app = szCert + IDEN_FIDO_SIZE;
+	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
+	if (!*app || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, app, -1,
+		szAppIdUnicode, _countof(szAppIdUnicode))) return;
 
 	// fetch value from registry
 	fido_public_key_buffer_t tPublicKey;
@@ -758,8 +758,10 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
 	WCHAR szAppDisplayUnicode[FIDO_MAX_DISPLAY_LEN];
 
-	if (!MultiByteToWideChar(CP_UTF8, 0, szApplication, -1, szAppIdUnicode, _countof(szAppIdUnicode)) ||
-		!MultiByteToWideChar(CP_UTF8, 0, szDisplayName, -1, szAppDisplayUnicode, _countof(szAppDisplayUnicode)))
+	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szApplication, -1,
+			szAppIdUnicode, _countof(szAppIdUnicode)) ||
+		!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szDisplayName, -1,
+			szAppDisplayUnicode, _countof(szAppDisplayUnicode)))
 		return E_INVALIDARG;
 
 	const fido_algorithm_details_t* pAlgorithm = NULL;

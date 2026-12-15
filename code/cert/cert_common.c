@@ -311,8 +311,11 @@ BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 		"Fingerprint", sFingerPrint != NULL ? sFingerPrint : "",
 		"Would you like to permit this signing operation?");
 
-	int iResponse = MessageBox(hWndOwner, sMessage, "Certificate & Key Usage Confirmation - Pageant",
+	int codepage = bIsCert && cert_is_fidopath(sComment) ? CP_UTF8 : CP_ACP;
+	WCHAR *message = dup_mb_to_wc(codepage, sMessage);
+	int iResponse = MessageBoxW(hWndOwner, message, L"Certificate & Key Usage Confirmation - Pageant",
 		MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO);
+	sfree(message);
 	sfree(sMessage);
 	sfree(sDescription);
 
