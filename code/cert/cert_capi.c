@@ -98,36 +98,35 @@ static void cert_capi_clear_expired_pin(LPCSTR szCert, NCRYPT_PROV_HANDLE hProvi
 
 void cert_capi_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* phStore)
 {
-	HCERTSTORE hStore = cert_capi_get_cert_store();
-	if (hStore == NULL)
-	{
-		return;
-	}
+	// Ask the store for the exact thumbprint, including archived certificates.
+	BYTE thumb[SHA1_BINARY_SIZE];
+	if (!cert_parse_sha1_selector(szCert, IDEN_CAPI, '\0', thumb, NULL)) return;
+	HCERTSTORE store = cert_capi_get_cert_store();
+	if (!store) return;
 
-	// convert the sha1 string from hex to binary
-	BYTE pbThumb[SHA1_BINARY_SIZE];
-	if (!cert_parse_sha1_selector(szCert, IDEN_CAPI, '\0', pbThumb, NULL))
-	{
-		CertCloseStore(hStore, 0);
-		return;
-	}
+	CRYPT_HASH_BLOB hash = { sizeof(thumb), thumb };
+	*ppCertCtx = CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+		0, CERT_FIND_SHA1_HASH, &hash, NULL);
+	if (*ppCertCtx)
+		*phStore = store;
+	else
+		CertCloseStore(store, 0);
+}
 
-	// enumerate the store looking for the certificate
-	PCCERT_CONTEXT pFindCertContext = NULL;
-	while ((pFindCertContext = CertEnumCertificatesInStore(
-		hStore, pFindCertContext)) != NULL)
-	{
-		if (cert_context_matches_sha1(pFindCertContext, pbThumb))
-		{
-			// we found a matching cert, return its context and owning store
-			*phStore = hStore;
-			*ppCertCtx = pFindCertContext;
-			return;
-		}
-	}
+static PCRYPT_KEY_PROV_INFO cert_capi_provider_info(PCCERT_CONTEXT cert)
+{
+	DWORD size = 0;
+	if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, NULL, &size) ||
+		size < sizeof(CRYPT_KEY_PROV_INFO))
+		return NULL;
 
-	// cleanup
-	CertCloseStore(hStore, 0);
+	PCRYPT_KEY_PROV_INFO info = (PCRYPT_KEY_PROV_INFO)snewn(size, BYTE);
+	if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, info, &size))
+	{
+		sfree(info);
+		return NULL;
+	}
+	return info;
 }
 
 BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
@@ -153,11 +152,8 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 	BOOL bHashSuccess = FALSE;
 
 	// pull provider information from certificate
-	PCRYPT_KEY_PROV_INFO pProviderInfo = NULL;
-	DWORD iProviderInfoSize = 0;
-	if (CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &iProviderInfoSize) != FALSE &&
-		CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID,
-			(pProviderInfo = (PCRYPT_KEY_PROV_INFO)snewn(iProviderInfoSize, BYTE)), &iProviderInfoSize) != FALSE)
+	PCRYPT_KEY_PROV_INFO pProviderInfo = cert_capi_provider_info(pCertCtx);
+	if (pProviderInfo)
 	{
 		HCRYPTPROV_OR_NCRYPT_KEY_HANDLE hCryptProv = 0;
 		NCRYPT_PROV_HANDLE hNCryptProv = 0;
@@ -187,9 +183,9 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 	}
 
 	// cleanup certificate handles and return
-	if (pCertCtx != NULL) { CertFreeCertificateContext(pCertCtx); }
-	if (hCertStore != NULL) { CertCloseStore(hCertStore, 0); }
-	if (pProviderInfo != NULL) sfree(pProviderInfo);
+	CertFreeCertificateContext(pCertCtx);
+	CertCloseStore(hCertStore, 0);
+	sfree(pProviderInfo);
 	return bHashSuccess;
 }
 
@@ -215,11 +211,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 	// stores the address to the final signed data
 	LPBYTE pSignedData = NULL;
-	PCRYPT_KEY_PROV_INFO pProviderInfo = NULL;
-	DWORD iProviderInfoSize = 0;
-	if (CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &iProviderInfoSize) != FALSE &&
-		CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID,
-			(pProviderInfo = (PCRYPT_KEY_PROV_INFO)snewn(iProviderInfoSize, BYTE)), &iProviderInfoSize) != FALSE)
+	PCRYPT_KEY_PROV_INFO pProviderInfo = cert_capi_provider_info(pCertCtx);
+	if (pProviderInfo)
 	{
 		LPBYTE pSig = NULL;
 		DWORD iSig = 0;
@@ -322,9 +315,9 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	}
 
 	// cleanup certificate handles and return
-	if (pCertCtx != NULL) { CertFreeCertificateContext(pCertCtx); }
-	if (hCertStore != NULL) { CertCloseStore(hCertStore, 0); }
-	if (pProviderInfo != NULL) sfree(pProviderInfo);
+	CertFreeCertificateContext(pCertCtx);
+	CertCloseStore(hCertStore, 0);
+	sfree(pProviderInfo);
 	return pSignedData;
 }
 
@@ -343,11 +336,8 @@ BOOL cert_capi_delete_key(LPCSTR szCert)
 	if (pCertCtx == NULL) return FALSE;
 
 	BOOL bSuccess = FALSE;
-	PCRYPT_KEY_PROV_INFO pProviderInfo = NULL;
-	DWORD iProviderInfoSize = 0;
-	if (CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &iProviderInfoSize) != FALSE &&
-		CertGetCertificateContextProperty(pCertCtx, CERT_KEY_PROV_INFO_PROP_ID,
-			(pProviderInfo = (PCRYPT_KEY_PROV_INFO)snewn(iProviderInfoSize, BYTE)), &iProviderInfoSize) != FALSE)
+	PCRYPT_KEY_PROV_INFO pProviderInfo = cert_capi_provider_info(pCertCtx);
+	if (pProviderInfo)
 	{
 		HCRYPTPROV_OR_NCRYPT_KEY_HANDLE hCryptProv = 0;
 		NCRYPT_KEY_HANDLE hNCryptKey = 0;

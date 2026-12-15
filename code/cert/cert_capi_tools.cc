@@ -11,8 +11,8 @@
 #include "cert_capi.h"
 
 #pragma comment(lib,"comsuppw.lib")
-#include <fstream>
-CComPtr<IObjectId> GetObjectId(_bstr_t sAlgName)
+
+static CComPtr<IObjectId> GetObjectId(_bstr_t sAlgName)
 {
     CComPtr<IObjectId> oAlgOid;
     if (FAILED(CoCreateInstance(__uuidof(CObjectId), NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&oAlgOid))) ||
@@ -161,30 +161,13 @@ EXTERN_C LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL 
     tKeyCleanup.pKey = nullptr;
     if (FAILED(oEnrollment->get_Certificate(XCN_CRYPT_STRING_BINARY, &sInstalledCert))) return NULL;
 
-    // fetch dummy context so we can lookup the thumbprint
-    PCCERT_CONTEXT tDummyCertContext = CertCreateCertificateContext(
-        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        (LPCBYTE)sInstalledCert.m_str,
-        SysStringByteLen(sInstalledCert));
-
-    // now use the public key to find the unified certificate in the cer store
-    LPSTR szThumbprint = NULL;
-    if (tDummyCertContext != NULL)
-    {
-        HCERTSTORE hCertStore = cert_capi_get_cert_store();
-        PCCERT_CONTEXT tUnifiedCert = CertFindCertificateInStore(hCertStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-            0, CERT_FIND_PUBLIC_KEY, (PVOID)&tDummyCertContext->pCertInfo->SubjectPublicKeyInfo, NULL);
-        if (tUnifiedCert != NULL)
-        {
-            szThumbprint = cert_get_cert_thumbprint(IDEN_CAPI, tUnifiedCert);
-            CertFreeCertificateContext(tUnifiedCert);
-        }
-        CertCloseStore(hCertStore, 0);
-    }
-
-    // cleanup
-    if (tDummyCertContext != NULL) CertFreeCertificateContext(tDummyCertContext);
-    return szThumbprint;
+    // Use the exact certificate installed by enrollment, even if another certificate shares its public key.
+    PCCERT_CONTEXT cert = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+        (LPCBYTE)sInstalledCert.m_str, SysStringByteLen(sInstalledCert));
+    if (!cert) return NULL;
+    LPSTR selector = cert_get_cert_thumbprint(IDEN_CAPI, cert);
+    CertFreeCertificateContext(cert);
+    return selector;
 }
 
 #endif // PUTTY_CAC
