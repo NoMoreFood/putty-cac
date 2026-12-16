@@ -836,7 +836,7 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 		tCredentialOptions.Extensions.pExtensions = &tCredProtectExt;
 	}
 
-	//  create new credential on the key on a seperate thread
+	// Create the credential on a worker thread.
 	struct MakeCredentialThreadParams pParams = { 0 };
 	pParams.hWnd = cert_fido_get_assertion_hwnd();
 	pParams.pPubKeyCredParams = &WebAuthNCredentialParameters;
