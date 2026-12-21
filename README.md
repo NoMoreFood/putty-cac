@@ -14,14 +14,6 @@ Use Microsoft Windows 10 or later. The requirements depend on how you access you
 * **PKCS #11** — Install a PKCS #11 DLL that matches the architecture of the PuTTY CAC executable. Your token manufacturer or a project such as OpenSC may provide one.
 * **FIDO** — Use a Windows-compatible security key. On Windows 11, you can also use a compatible Android phone or iPhone through Windows' built-in passkey support.
 
-## Post-Quantum Cryptography (PQC)
-
-PuTTY CAC supports ML-DSA-44, ML-DSA-65, and ML-DSA-87 for **SSH user authentication**. The certificate must contain an ML-DSA public key, and the server must accept the corresponding SSH algorithm, such as `ssh-mldsa-65` or `x509v3-mldsa-65`.
-
-**If you use a smart card or other hardware token, the token itself must support signing with the selected ML-DSA parameter set.** For CAPI, you also need a Windows CNG key storage provider that supports ML-DSA. For PKCS #11, the library must support the `CKM_ML_DSA` signing mechanism.
-
-**SSH key exchange** is independent of user authentication. PuTTY CAC can negotiate a hybrid key exchange using ML-KEM or NTRU Prime with a compatible server. For example, you can use `mlkem768x25519-sha256` even when signing in with an RSA, ECDSA, or FIDO key.
-
 ## Usage
 
 1. In PuTTY, open **Connection > SSH > Certificate** and choose **Set CAPI Cert**, **Set PKCS Cert**, or **Set FIDO Key**. Selecting a key enables certificate or key authentication for the session.
@@ -97,6 +89,27 @@ PuTTY, Plink, PSCP, PSFTP, and Pageant share the following settings across sessi
 By default, PuTTY CAC uses the public key in the certificate for SSH authentication. A self-signed certificate works if the server authorizes that key. Administrators can restrict access to approved keys through `authorized_keys` or an `AuthorizedKeysCommand` that looks up issued keys.
 
 For servers that support [RFC 6187](https://www.rfc-editor.org/rfc/rfc6187.html), enable **Attempt X.509v3 certificate authentication** under **Connection > SSH > Certificate > X509 Options** or use `-x509`. This experimental setting is shared with Pageant and affects the key format copied to the clipboard. If the server does not advertise or accept the certificate format, PuTTY CAC can fall back to the raw SSH public key from the same certificate.
+
+### Post-Quantum Cryptography (PQC)
+
+PuTTY CAC supports hybrid **key exchange** using ML-KEM or NTRU Prime independently of **user authentication**. For example, you can use `mlkem768x25519-sha256` while signing in with an RSA, ECDSA, or FIDO key.
+
+| SSH server | Minimum version or commit | Use | Algorithm names tested with PuTTY CAC |
+| --- | --- | --- | --- |
+| OpenSSH Portable | [`3818a3e`](https://github.com/openssh/openssh-portable/commit/3818a3ea07024ef000380d4f5cf6b560aa396430) (development) | Public key authentication | `ssh-mldsa87-p384` |
+| PKIX-SSH | [20.0](https://roumenpetrov.info/secsh/#news20261010) | Public key authentication | `ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87` |
+| PKIX-SSH | [20.0](https://roumenpetrov.info/secsh/#news20261010) | X.509v3 authentication | `x509v3-mldsa-44`, `x509v3-mldsa-65`, `x509v3-mldsa-87` |
+| OpenSSH Portable | [8.5p1](https://www.openssh.org/txt/release-8.5) | Key exchange | `sntrup761x25519-sha512@openssh.com` |
+| OpenSSH Portable | [9.9p1](https://www.openssh.org/txt/release-9.9) | Key exchange | `sntrup761x25519-sha512`, `mlkem768x25519-sha256` |
+| PKIX-SSH | [17.0](https://roumenpetrov.info/secsh/#news20250829) | Key exchange | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` |
+
+The server must enable the selected algorithm. Tests used OpenSSH Portable development builds `3818a3e` and [`52f5010`](https://github.com/openssh/openssh-portable/commit/52f50107b6d1fe000e76c3bd14e1b81cc230e2e3) plus PKIX-SSH 20.0 and 20.1 with OpenSSL 3.5.10.
+
+**OpenSSH** — In **CAPI Tools**, select `ssh-mldsa87-p384` and **Software** to create a Windows certificate that combines ML-DSA-87 and ECDSA P-384. OpenSSH added this algorithm after [10.6p2](https://www.openssh.org/releasenotes.html#10.6p2). On builds that support it but leave it disabled, add `PubkeyAcceptedAlgorithms +ssh-mldsa87-p384` to `sshd_config`.
+
+**PKIX-SSH** — ML-DSA authentication requires OpenSSL 3.5 or later on the server. Use a certificate with the matching ML-DSA parameter set. For the `x509v3-` algorithms, enable [X.509v3 certificate authentication](#certificates).
+
+**Smart cards and hardware tokens** must support signing with the selected ML-DSA parameter set. For CAPI, you also need a Windows CNG key storage provider that supports ML-DSA. For PKCS #11, the library must support the `CKM_ML_DSA` signing mechanism.
 
 ### Federal Information Processing Standards (FIPS) Compliance
 
