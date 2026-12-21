@@ -106,6 +106,7 @@ EXTERN_C LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL 
         FAILED(oRequest->put_Issuer(oName)) ||
         FAILED(oRequest->put_NotBefore(iNotBefore)) ||
         FAILED(oRequest->put_NotAfter(iNotAfter)) ||
+        (!strcmp(szAlgName, SSH_MLDSA87_P384) && FAILED(oRequest->put_HashAlgorithm(GetObjectId(szOID_NIST_sha512)))) ||
         (!mldsa && FAILED(oRequest->put_HashAlgorithm(GetObjectId(szOID_NIST_sha256)))))
     {
         return NULL;

@@ -16,6 +16,8 @@ typedef struct cert_mldsa_params
 	const struct ssh_keyalg *raw, *x509;
 } cert_mldsa_params;
 
+#define SSH_MLDSA87_P384 "ssh-mldsa87-p384"
+
 #ifdef PUTTY_CAC_SSH_TYPES_DEFINED
 struct cert_mldsa_key
 {
@@ -23,7 +25,7 @@ struct cert_mldsa_key
 	strbuf *public_key, *cert_body;
 };
 
-extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87;
+extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87, ssh_mldsa87_p384;
 extern const ssh_keyalg ssh_x509v3_mldsa_44, ssh_x509v3_mldsa_65, ssh_x509v3_mldsa_87;
 
 struct x509_ssh_rsa_key

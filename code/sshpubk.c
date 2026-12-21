@@ -570,6 +570,7 @@ const ssh_keyalg *const all_keyalgs[] = {
     &ssh_mldsa_44,
     &ssh_mldsa_65,
     &ssh_mldsa_87,
+    &ssh_mldsa87_p384,
     &ssh_x509v3_mldsa_44,
     &ssh_x509v3_mldsa_65,
     &ssh_x509v3_mldsa_87,

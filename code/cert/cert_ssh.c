@@ -472,15 +472,20 @@ static BOOL cert_build_x509_public_blob_body(
 	return TRUE;
 }
 
-// RFC 9881 identifies the parameter set in the OID. Parameters must be absent.
+// FIPS 204, Table 2 lists ML-DSA public key and signature sizes in bytes.
+enum { MLDSA87_PUBLIC = 2592, MLDSA87_SIG = 4627, P384_POINT = 97 };
+
+// CNG reports the maximum signature size, including up to 104 bytes of DER for P-384.
 static const cert_mldsa_params mldsa_sets[] = {
 	{ "2.16.840.1.101.3.4.3.17", 1312, 2420, &ssh_mldsa_44, &ssh_x509v3_mldsa_44 },
 	{ "2.16.840.1.101.3.4.3.18", 1952, 3309, &ssh_mldsa_65, &ssh_x509v3_mldsa_65 },
-	{ "2.16.840.1.101.3.4.3.19", 2592, 4627, &ssh_mldsa_87, &ssh_x509v3_mldsa_87 },
+	{ "2.16.840.1.101.3.4.3.19", MLDSA87_PUBLIC, MLDSA87_SIG, &ssh_mldsa_87, &ssh_x509v3_mldsa_87 },
+	{ "1.3.6.1.5.5.7.6.49", MLDSA87_PUBLIC + P384_POINT, MLDSA87_SIG + 104, &ssh_mldsa87_p384, NULL },
 };
 
 const cert_mldsa_params *cert_mldsa_by_alg(const ssh_keyalg *alg)
 {
+	if (!alg) return NULL;
 	for (size_t i = 0; i < lenof(mldsa_sets); i++)
 	{
 		const cert_mldsa_params *set = &mldsa_sets[i];
@@ -496,6 +501,7 @@ const cert_mldsa_params *cert_mldsa_by_name(LPCSTR name)
 
 static const cert_mldsa_params *mldsa_cert_params(PCCERT_CONTEXT cert)
 {
+	// RFC 9881 identifies the parameter set in the OID. Parameters must be absent.
 	const CERT_PUBLIC_KEY_INFO *info = &cert->pCertInfo->SubjectPublicKeyInfo;
 	if (info->Algorithm.Parameters.cbData || info->PublicKey.cUnusedBits) return NULL;
 
@@ -520,12 +526,12 @@ static ssh_key *mldsa_key(const ssh_keyalg *alg, ptrlen pub, ptrlen body)
 static struct ssh2_userkey *cert_mldsa_load(LPCSTR selector, PCCERT_CONTEXT cert, HCERTSTORE store, BOOL x509)
 {
 	const cert_mldsa_params *set = mldsa_cert_params(cert);
-	if (!set) return NULL;
+	if (!set || (set->raw == &ssh_mldsa87_p384 && !cert_is_capipath(selector))) return NULL;
 
 	// Keep the signing key in the provider and preserve the optional chain.
 	BYTE *body = NULL;
 	size_t len = 0;
-	x509 = x509 && cert_build_x509_public_blob_body(cert, store, &body, &len);
+	x509 = x509 && set->x509 && cert_build_x509_public_blob_body(cert, store, &body, &len);
 
 	const CRYPT_BIT_BLOB *pub = &cert->pCertInfo->SubjectPublicKeyInfo.PublicKey;
 	ssh2_userkey *userkey = snew(ssh2_userkey);
@@ -545,7 +551,19 @@ static ssh_key *mldsa_new_pub(const ssh_keyalg *alg, ptrlen blob)
 		BinarySource_BARE_INIT_PL(src, blob);
 		if (!ptrlen_eq_string(get_string(src), alg->ssh_id)) return NULL;
 		ptrlen pub = get_string(src);
-		if (get_err(src) || get_avail(src) || pub.len != set->public_len) return NULL;
+		if (get_err(src) || get_avail(src)) return NULL;
+		if (alg == &ssh_mldsa87_p384)
+		{
+			// SSH prefixes the uncompressed point with a length. CNG concatenates it directly.
+			const BYTE *p = pub.ptr;
+			if (pub.len != set->public_len + 4 || GET_32BIT_MSB_FIRST(p + MLDSA87_PUBLIC) != P384_POINT ||
+				p[MLDSA87_PUBLIC + 4] != 4) return NULL;
+			BYTE native[MLDSA87_PUBLIC + P384_POINT];
+			memcpy(native, p, MLDSA87_PUBLIC);
+			memcpy(native + MLDSA87_PUBLIC, p + MLDSA87_PUBLIC + 4, P384_POINT);
+			return mldsa_key(alg, make_ptrlen(native, sizeof(native)), make_ptrlen(NULL, 0));
+		}
+		if (pub.len != set->public_len) return NULL;
 		return mldsa_key(alg, pub, make_ptrlen(NULL, 0));
 	}
 
@@ -577,8 +595,53 @@ static void mldsa_public_blob(ssh_key *sshk, BinarySink *bs)
 	put_stringz(bs, sshk->vt->ssh_id);
 	if (key->cert_body)
 		put_datapl(bs, ptrlen_from_strbuf(key->cert_body));
+	else if (sshk->vt == &ssh_mldsa87_p384)
+	{
+		put_uint32(bs, MLDSA87_PUBLIC + 4 + P384_POINT);
+		put_data(bs, key->public_key->u, MLDSA87_PUBLIC);
+		put_string(bs, key->public_key->u + MLDSA87_PUBLIC, P384_POINT);
+	}
 	else
 		put_stringpl(bs, ptrlen_from_strbuf(key->public_key));
+}
+
+// DER integers and SSH mpints have identical signed contents. Only their framing differs.
+static strbuf *mldsa87_p384_signature(ptrlen sig, bool to_ssh)
+{
+	BinarySource src[1];
+	BinarySource_BARE_INIT_PL(src, sig);
+	ptrlen ml = get_data(src, MLDSA87_SIG), parts[2];
+	if (to_ssh)
+	{
+		if (get_byte(src) != 0x30) return NULL;
+		size_t len = get_byte(src);
+		if (len != get_avail(src)) return NULL;
+	}
+	for (size_t i = 0; i < 2; i++)
+	{
+		if (to_ssh && get_byte(src) != 0x02) return NULL;
+		parts[i] = to_ssh ? get_pstring(src) : get_string(src);
+		LPCBYTE value;
+		size_t len;
+		if (get_err(src) || !cert_der_positive_integer(parts[i].ptr, parts[i].len, &value, &len) || len > 48)
+			return NULL;
+	}
+	if (get_avail(src)) return NULL;
+
+	strbuf *out = strbuf_new();
+	put_datapl(out, ml);
+	if (!to_ssh)
+	{
+		put_byte(out, 0x30);
+		put_byte(out, (BYTE)(4 + parts[0].len + parts[1].len));
+	}
+	for (size_t i = 0; i < 2; i++)
+	{
+		if (to_ssh) put_uint32(out, (DWORD)parts[i].len);
+		else put_uint16(out, 0x0200 | (BYTE)parts[i].len);
+		put_datapl(out, parts[i]);
+	}
+	return out;
 }
 
 static bool mldsa_verify(ssh_key *sshk, ptrlen signature, ptrlen data)
@@ -589,17 +652,22 @@ static bool mldsa_verify(ssh_key *sshk, ptrlen signature, ptrlen data)
 	BinarySource_BARE_INIT_PL(src, signature);
 	if (!ptrlen_eq_string(get_string(src), set->raw->ssh_id)) return false;
 	ptrlen sig = get_string(src);
-	if (get_err(src) || get_avail(src) || sig.len != set->signature_len || data.len > MAXDWORD) return false;
+	if (get_err(src) || get_avail(src) || data.len > MAXDWORD) return false;
+	bool composite = sshk->vt == &ssh_mldsa87_p384;
+	if (!composite && sig.len != set->signature_len) return false;
 
-	// Pure ML-DSA signs the original message with an empty context.
+	// CNG verifies the original SSH message, including both components for composite keys.
 	CERT_PUBLIC_KEY_INFO info = { 0 };
 	info.Algorithm.pszObjId = (LPSTR)set->oid;
 	info.PublicKey.pbData = key->public_key->u;
 	info.PublicKey.cbData = set->public_len;
 	BCRYPT_KEY_HANDLE handle = NULL;
 	if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &info, 0, NULL, &handle)) return false;
-	bool valid = BCryptVerifySignature(handle, NULL, (PUCHAR)data.ptr, (ULONG)data.len,
+	strbuf *native = composite ? mldsa87_p384_signature(sig, false) : NULL;
+	if (native) sig = ptrlen_from_strbuf(native);
+	bool valid = (!composite || native) && BCryptVerifySignature(handle, NULL, (PUCHAR)data.ptr, (ULONG)data.len,
 		(PUCHAR)sig.ptr, (ULONG)sig.len, 0) == 0;
+	if (native) strbuf_free(native);
 	BCryptDestroyKey(handle);
 	return valid;
 }
@@ -609,6 +677,7 @@ static int mldsa_pubkey_bits(const ssh_keyalg *alg, ptrlen blob)
 	ssh_key *key = mldsa_new_pub(alg, blob);
 	if (!key) return -1;
 	mldsa_free(key);
+	if (alg == &ssh_mldsa87_p384) return 640;
 	const cert_mldsa_params *set = alg->extra;
 	return 8 * set->public_len;
 }
@@ -630,6 +699,7 @@ static key_components *mldsa_components(ssh_key *sshk)
 
 static char *mldsa_desc(const ssh_keyalg *alg)
 {
+	if (alg == &ssh_mldsa87_p384) return dupstr("ML-DSA-87 + P-384");
 	const cert_mldsa_params *set = alg->extra;
 	return dupprintf("ML-DSA-%s%s", set->raw->ssh_id + strlen("ssh-mldsa-"), alg == set->x509 ? " (X.509v3)" : "");
 }
@@ -668,6 +738,7 @@ static char *mldsa_invalid(ssh_key *key, unsigned flags)
 const ssh_keyalg ssh_mldsa_44 = MLDSA_ALG("ssh-mldsa-44", 0);
 const ssh_keyalg ssh_mldsa_65 = MLDSA_ALG("ssh-mldsa-65", 1);
 const ssh_keyalg ssh_mldsa_87 = MLDSA_ALG("ssh-mldsa-87", 2);
+const ssh_keyalg ssh_mldsa87_p384 = MLDSA_ALG(SSH_MLDSA87_P384, 3);
 const ssh_keyalg ssh_x509v3_mldsa_44 = MLDSA_ALG("x509v3-mldsa-44", 0);
 const ssh_keyalg ssh_x509v3_mldsa_65 = MLDSA_ALG("x509v3-mldsa-65", 1);
 const ssh_keyalg ssh_x509v3_mldsa_87 = MLDSA_ALG("x509v3-mldsa-87", 2);
@@ -1372,6 +1443,17 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		strbuf_free(pRawSigWrapped);
 		mp_free(r);
 		mp_free(s);
+	}
+	else if (userkey->key->vt == &ssh_mldsa87_p384)
+	{
+		strbuf *sig = mldsa87_p384_signature(make_ptrlen(pRawSig, iRawSigLen), true);
+		if (!sig)
+		{
+			sfree(pRawSig);
+			return FALSE;
+		}
+		put_stringz(pSignature, sHashAlgName);
+		put_stringsb(pSignature, sig);
 	}
 	else if (mldsa || userkey->key->vt == &ssh_ecdsa_ed25519_sk)
 	{

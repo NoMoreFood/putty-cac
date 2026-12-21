@@ -273,7 +273,8 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		"ecdsa-sha2-nistp521",
 		"ssh-mldsa-44",
 		"ssh-mldsa-65",
-		"ssh-mldsa-87"
+		"ssh-mldsa-87",
+		SSH_MLDSA87_P384
 	};
 
 	// handle certificate filter - ignore expired
@@ -308,6 +309,13 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		}
 		dlg_listbox_select(ctrl, dlg, 1);
 		dlg_update_done(ctrl, dlg);
+	}
+
+	if (ctrl == capid->capi_algo_combobox && event == EVENT_SELCHANGE)
+	{
+		int index = dlg_listbox_index(ctrl, dlg);
+		if (index >= 0 && !strcmp(szAlgTable[dlg_listbox_getid(ctrl, dlg, index)], SSH_MLDSA87_P384))
+			dlg_radiobutton_set(capid->capi_provider_radio, dlg, 1);
 	}
 
 	// handle capi key create button press
