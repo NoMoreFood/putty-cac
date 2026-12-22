@@ -251,16 +251,22 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 				pPadInfo = &tInfo;
 			}
 
-			// Pure ML-DSA takes the full SSH message and hashes it internally.
+			// ML-DSA and composite keys take the full SSH message.
 			DWORD inputLen = iDataToSignLen;
 			LPBYTE digest = mldsa ? NULL :
 				cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, FALSE);
 			LPBYTE input = mldsa ? (LPBYTE)pDataToSign : digest;
-			if (input && NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
-					NULL, 0, &iSig, iPadFlag) == ERROR_SUCCESS &&
-				(!mldsa || iSig == mldsa->signature_len) &&
+
+			// Reserve the maximum DER size even if the provider reports a shorter P-384 signature.
+			DWORD required = 0;
+			BOOL sized = input && NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
+				NULL, 0, &required, iPadFlag) == ERROR_SUCCESS;
+			DWORD capacity = mldsa ? mldsa->signature_len : required;
+			if (sized && required > 0 && (required == capacity ||
+					(userkey->key->vt == &ssh_mldsa87_p384 && required < capacity)) &&
 				NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
-					pSig = snewn(iSig, BYTE), iSig, &iSig, iPadFlag) == ERROR_SUCCESS)
+					pSig = snewn(capacity, BYTE), capacity, &iSig, iPadFlag) == ERROR_SUCCESS &&
+				iSig <= capacity)
 			{
 				pSignedData = pSig;
 				*iSigLen = iSig;

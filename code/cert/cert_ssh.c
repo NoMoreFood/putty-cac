@@ -496,7 +496,7 @@ static BOOL cert_build_x509_public_blob_body(
 // FIPS 204, Table 2 lists ML-DSA public key and signature sizes in bytes.
 enum { MLDSA87_PUBLIC = 2592, MLDSA87_SIG = 4627, P384_POINT = 97 };
 
-// CNG reports the maximum signature size, including up to 104 bytes of DER for P-384.
+// The composite signature limit includes up to 104 bytes of DER for P-384.
 static const cert_mldsa_params mldsa_sets[] = {
 	{ "2.16.840.1.101.3.4.3.17", 1312, 2420, &ssh_mldsa_44, &ssh_x509v3_mldsa_44 },
 	{ "2.16.840.1.101.3.4.3.18", 1952, 3309, &ssh_mldsa_65, &ssh_x509v3_mldsa_65 },
