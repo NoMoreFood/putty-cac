@@ -38,6 +38,9 @@
 #include "crypto/ntru.h"
 #include "crypto/mlkem.h"
 #include "proxy/cproxy.h"
+#ifdef PUTTY_CAC
+#include "cert_common.h"
+#endif
 
 static NORETURN PRINTF_LIKE(1, 2) void fatal_error(const char *p, ...)
 {
@@ -1600,6 +1603,7 @@ OPTIONAL_PTR_FUNC(string)
     JUXTAPOSE1(FUNC_INNER, (outtype, fname, fname##_wrapper, __VA_ARGS__))
 
 #define ARG(type, arg)  _predummy_##arg; TD_##type arg; int _postdummy_##arg
+#undef VOID
 #define VOID _voiddummy
 #define FUNC_INNER(outtype, fname, realname, ...)       \
     typedef struct ARGS_##fname {                       \

@@ -238,6 +238,27 @@ BOOL cert_x509_ecdsa_public_key(LPCSTR szKeyAlg,
 			0x06, pCurveOid, iCurveOidLen);
 }
 
+static WeierstrassPoint *cert_decode_nist_point(const struct ec_curve *curve, LPCBYTE data, size_t len)
+{
+	const size_t bytes = curve->fieldBytes;
+	if (len != 1 + 2 * bytes || data[0] != 0x04) return NULL;
+
+	// Check the coordinate ranges before importing them into the curve's field.
+	mp_int *x = mp_from_bytes_be(make_ptrlen(data + 1, bytes));
+	mp_int *y = mp_from_bytes_be(make_ptrlen(data + 1 + bytes, bytes));
+	WeierstrassPoint *point = NULL;
+	if (!mp_cmp_hs(x, curve->p) && !mp_cmp_hs(y, curve->p))
+		point = ecc_weierstrass_point_new(curve->w.wc, x, y);
+	mp_free(x);
+	mp_free(y);
+	if (point && !ecc_weierstrass_point_valid(point))
+	{
+		ecc_weierstrass_point_free(point);
+		return NULL;
+	}
+	return point;
+}
+
 static BOOL cert_der_positive_integer(LPCBYTE pValue, size_t iValueLen,
 	LPCBYTE* ppInteger, size_t* piIntegerLen)
 {
@@ -499,6 +520,17 @@ const cert_mldsa_params *cert_mldsa_by_name(LPCSTR name)
 	return cert_mldsa_by_alg(find_pubkey_alg(name));
 }
 
+static bool mldsa87_p384_point_valid(LPCBYTE data)
+{
+	const struct ec_curve *curve;
+	const ssh_keyalg *alg;
+	if (!ec_nist_alg_and_curve_by_bits(384, &curve, &alg)) return false;
+	WeierstrassPoint *point = cert_decode_nist_point(curve, data, P384_POINT);
+	if (!point) return false;
+	ecc_weierstrass_point_free(point);
+	return true;
+}
+
 static const cert_mldsa_params *mldsa_cert_params(PCCERT_CONTEXT cert)
 {
 	// RFC 9881 identifies the parameter set in the OID. Parameters must be absent.
@@ -508,8 +540,11 @@ static const cert_mldsa_params *mldsa_cert_params(PCCERT_CONTEXT cert)
 	for (size_t i = 0; i < lenof(mldsa_sets); i++)
 	{
 		const cert_mldsa_params *set = &mldsa_sets[i];
-		if (!strcmp(info->Algorithm.pszObjId, set->oid) && info->PublicKey.cbData == set->public_len)
-			return set;
+		if (strcmp(info->Algorithm.pszObjId, set->oid) || info->PublicKey.cbData != set->public_len)
+			continue;
+		if (set->raw == &ssh_mldsa87_p384 && !mldsa87_p384_point_valid(info->PublicKey.pbData + MLDSA87_PUBLIC))
+			return NULL;
+		return set;
 	}
 	return NULL;
 }
@@ -557,7 +592,7 @@ static ssh_key *mldsa_new_pub(const ssh_keyalg *alg, ptrlen blob)
 			// SSH prefixes the uncompressed point with a length. CNG concatenates it directly.
 			const BYTE *p = pub.ptr;
 			if (pub.len != set->public_len + 4 || GET_32BIT_MSB_FIRST(p + MLDSA87_PUBLIC) != P384_POINT ||
-				p[MLDSA87_PUBLIC + 4] != 4) return NULL;
+				!mldsa87_p384_point_valid(p + MLDSA87_PUBLIC + 4)) return NULL;
 			BYTE native[MLDSA87_PUBLIC + P384_POINT];
 			memcpy(native, p, MLDSA87_PUBLIC);
 			memcpy(native + MLDSA87_PUBLIC, p + MLDSA87_PUBLIC + 4, P384_POINT);
@@ -878,36 +913,19 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 		if (!cert_x509_ecdsa_public_key(x509Alg->ssh_id, pCertContext->pbCertEncoded,
 			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
 			return NULL;
-		if (iEncodedPointLen != pPubKey->cbData || pEncodedPoint[0] != 0x04)
-			return NULL;
 
-		const size_t iKeyBytes = (iKeyLength + 7) / 8;
+		// Validate the public point before allocating its provider-specific wrapper.
+		const struct ec_curve *curve;
+		const ssh_keyalg *alg;
+		if (!ec_nist_alg_and_curve_by_bits(iKeyLength, &curve, &alg)) return NULL;
+		WeierstrassPoint *point = cert_decode_nist_point(curve, pEncodedPoint, iEncodedPointLen);
+		if (!point) return NULL;
 
 		unsigned char* pCertData = NULL;
 		size_t iCertDataLen = 0;
 		if (bAttemptX509 && !cert_build_x509_public_blob_body(pCertContext, hCertStore, &pCertData, &iCertDataLen))
 		{
 			bAttemptX509 = FALSE;
-		}
-
-		// Validate the public point before allocating its provider-specific wrapper.
-		const struct ec_curve *curve;
-		const ssh_keyalg *alg;
-		if (!ec_nist_alg_and_curve_by_bits(iKeyLength, &curve, &alg))
-		{
-			sfree(pCertData);
-			return NULL;
-		}
-		mp_int *x = mp_from_bytes_be(make_ptrlen(pEncodedPoint + 1, iKeyBytes));
-		mp_int *y = mp_from_bytes_be(make_ptrlen(pEncodedPoint + 1 + iKeyBytes, iKeyBytes));
-		WeierstrassPoint *point = ecc_weierstrass_point_new(curve->w.wc, x, y);
-		mp_free(x);
-		mp_free(y);
-		if (!point || !ecc_weierstrass_point_valid(point))
-		{
-			if (point) ecc_weierstrass_point_free(point);
-			sfree(pCertData);
-			return NULL;
 		}
 
 		struct ecdsa_key *ec;

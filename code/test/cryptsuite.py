@@ -2757,6 +2757,26 @@ culpa qui officia deserunt mollit anim id est laborum.
                         self.assertFalse(ssh_key_verify(
                             key, badsig, test_message))
 
+    def testMLDSA87P384PublicKey(self):
+        alg = "mldsa87-p384"
+        if childprocess.funcall("checkenum", ["keyalg", alg]) != [b"ok"]:
+            self.skipTest("Composite keys require PUTTY_CAC")
+
+        def public_blob(point):
+            return (ssh_string(b"ssh-mldsa87-p384") +
+                    ssh_string(bytes(2592) + ssh_string(point)))
+
+        point = (b"\x04" + be_integer(p384.G.x.n, 384) +
+                 be_integer(p384.G.y.n, 384))
+        blob = public_blob(point)
+        key = ssh_key_new_pub(alg, blob)
+        self.assertIsNotNone(key)
+        self.assertEqual(key.public_blob(), blob)
+        self.assertEqual(ssh_key_public_bits(alg, blob), 640)
+
+        for invalid in [point[:-1], b"\x03" + point[1:], b"\x04" + bytes(96)]:
+            self.assertIsNone(ssh_key_new_pub(alg, public_blob(invalid)))
+
     def testSecurityKeyMethods(self):
         if childprocess.funcall("checkenum", ["keyalg", "sk-ed25519"]) != [b"ok"]:
             self.skipTest("Security keys require PUTTY_CAC")
