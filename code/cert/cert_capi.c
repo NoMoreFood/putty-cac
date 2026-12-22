@@ -276,7 +276,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 		}
 		else if (!mldsa && CryptAcquireContextW(&hCryptProv, pProviderInfo->pwszContainerName,
 			pProviderInfo->pwszProvName, pProviderInfo->dwProvType,
-			(pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? CRYPT_MACHINE_KEYSET : 0) != FALSE)
+			(pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? CRYPT_MACHINE_KEYSET : 0) != FALSE &&
+			cert_capi_key_matches(pCertCtx, hCryptProv, pProviderInfo->dwKeySpec))
 		{
 			// set pin prompt
 			if (cert_cache_enabled(CERT_QUERY) && (pin = cert_pin(userkey->comment, FALSE, NULL)) != NULL)
@@ -291,8 +292,7 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 			// CSP implementation
 			HCRYPTHASH hHash = (ULONG_PTR)NULL;
-			if (cert_capi_key_matches(pCertCtx, hCryptProv, pProviderInfo->dwKeySpec) &&
-				CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE &&
+			if (CryptCreateHash((HCRYPTPROV)hCryptProv, (ALG_ID)iHashAlg, 0, 0, &hHash) != FALSE &&
 				CryptHashData(hHash, (LPBYTE)pDataToSign, iDataToSignLen, 0) != FALSE &&
 				CryptSignHash(hHash, pProviderInfo->dwKeySpec, NULL, 0, NULL, &iSig) != FALSE &&
 				CryptSignHash(hHash, pProviderInfo->dwKeySpec, NULL, 0, pSig = snewn(iSig, BYTE), &iSig) != FALSE)
