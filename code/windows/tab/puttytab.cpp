@@ -124,6 +124,7 @@ struct Session
     ULONGLONG closeRequestedAt = 0;
     ULONGLONG scrollbarMissingSince = 0;
     bool attached = false;
+    bool frameRefreshPending = false;
     bool attachFailed = false;
     bool hasScrollbar = false;
     bool closing = false;
@@ -690,18 +691,23 @@ class App
                 theme::HandleCtlColor(message, reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam)));
         case WM_WINDOWPOSCHANGING:
         {
-            // Preposition child windows before a frame resize can expose PuTTY's native scrollbar.
+            // Let DefWindowProc enforce WM_GETMINMAXINFO before predicting the new client size.
+            // Only widening can expose PuTTY's native scrollbar; frame changes wait for WM_SIZE.
+            LRESULT result = DefWindowProcW(frame_, message, wParam, lParam);
             auto *position = reinterpret_cast<WINDOWPOS *>(lParam);
             RECT client{}, window{};
-            if (!(position->flags & SWP_NOSIZE) && GetClientRect(frame_, &client) && GetWindowRect(frame_, &window))
+            if (!(position->flags & (SWP_NOSIZE | SWP_FRAMECHANGED)) && GetWindowRect(frame_, &window) &&
+                position->cx > window.right - window.left && GetFrameClient(client))
             {
-                SIZE target{std::max(0L, position->cx - (window.right - window.left - client.right)),
-                    std::max(0L, position->cy - (window.bottom - window.top - client.bottom))};
-                Layout(false, &target);
+                SIZE target{client.right + (position->cx - (window.right - window.left)),
+                    client.bottom + (position->cy - (window.bottom - window.top))};
+                Layout(&target);
             }
-            break;
+            return result;
         }
-        case WM_SIZE: Layout(); return 0;
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) Layout();
+            return 0;
         case WM_SETFOCUS: FocusCurrentSession(); return 0;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && SetUrlCursor(reinterpret_cast<HWND>(wParam))) return TRUE;
@@ -1663,6 +1669,7 @@ class App
             {
                 session.terminal = nullptr;
                 session.attached = false;
+                session.frameRefreshPending = false;
                 session.hasScrollbar = false;
                 session.scrollbarMissingSince = 0;
             }
@@ -1754,14 +1761,15 @@ class App
         }
         session.originalParent = previousParent;
         session.attached = true;
-        Layout(true);
+        session.frameRefreshPending = true;
+        Layout();
         if (CurrentSession() == &session && restoreFocus) FocusCurrentSession();
         return true;
     }
 
     void EnsureEmbedded(Session &session)
     {
-        // Correct PuTTY scrollbar, maximize, visibility, and geometry drift while embedded.
+        // Correct PuTTY scrollbar, visibility, and geometry drift while embedded.
         if (!session.attached || !IsSessionTerminal(session)) return;
         bool hasScrollbar = HasVisibleScrollbar(session.terminal);
         ULONGLONG now = GetTickCount64();
@@ -1776,18 +1784,21 @@ class App
             if (CurrentSession() == &session) Layout();
             return;
         }
-        if (IsZoomed(session.terminal))
-        {
-            ShowWindowAsync(session.terminal, SW_RESTORE);
-            return;
-        }
         if (CurrentSession() == &session) PositionEmbedded(session, false);
         else if (IsWindowVisible(session.terminal)) ShowWindowAsync(session.terminal, SW_HIDE);
     }
 
-    void PositionEmbedded(Session &session, bool bringToTop, bool refreshFrame = false,
-        const SIZE *targetSize = nullptr)
+    bool GetFrameClient(RECT &client) const
     {
+        return frame_ && !IsIconic(frame_) && GetClientRect(frame_, &client) && !IsRectEmpty(&client);
+    }
+
+    void PositionEmbedded(Session &session, bool bringToTop, const SIZE *targetSize = nullptr)
+    {
+        // Polling can bypass Layout and see the old page size while the frame is collapsed.
+        RECT client{};
+        if (!GetFrameClient(client)) return;
+
         // Match PuTTY's adjusted outer window bounds to the tab page.
         RECT desired{}, windowRect{};
         if (targetSize)
@@ -1796,22 +1807,30 @@ class App
             desired.bottom = targetSize->cy;
         }
         else if (!GetClientRect(page_, &desired)) return;
+        if (IsRectEmpty(&desired)) return;
+        if (IsIconic(session.terminal) || IsZoomed(session.terminal))
+        {
+            // Restore only the selected terminal, without taking focus from the host.
+            if (!targetSize) ShowWindowAsync(session.terminal, SW_SHOWNOACTIVATE);
+            return;
+        }
         if (!GetWindowRect(session.terminal, &windowRect)) return;
         UINT dpi = GetDpiForWindow(session.terminal);
         LONG_PTR style = GetWindowLongPtrW(session.terminal, GWL_STYLE);
-        AdjustWindowRectExForDpi(&desired, static_cast<DWORD>(style), FALSE,
-            static_cast<DWORD>(GetWindowLongPtrW(session.terminal, GWL_EXSTYLE)), dpi);
+        if (!AdjustWindowRectExForDpi(&desired, static_cast<DWORD>(style), FALSE,
+            static_cast<DWORD>(GetWindowLongPtrW(session.terminal, GWL_EXSTYLE)), dpi)) return;
         if (session.hasScrollbar) desired.right += GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
         MapWindowPoints(nullptr, page_, reinterpret_cast<POINT *>(&windowRect), 2);
         bool moved = !EqualRect(&windowRect, &desired);
         if (moved && session.hasScrollbar) session.scrollbarMissingSince = 0;
-        if (!moved && IsWindowVisible(session.terminal) && !bringToTop && !refreshFrame) return;
+        if (!moved && IsWindowVisible(session.terminal) && !bringToTop && !session.frameRefreshPending) return;
         UINT flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW;
         if (!bringToTop) flags |= SWP_NOZORDER;
-        if (refreshFrame) flags |= SWP_FRAMECHANGED;
+        if (session.frameRefreshPending) flags |= SWP_FRAMECHANGED;
         if (IsHungAppWindow(session.terminal)) flags |= SWP_ASYNCWINDOWPOS;
-        SetWindowPos(session.terminal, bringToTop ? HWND_TOP : nullptr, desired.left, desired.top,
-            desired.right - desired.left, desired.bottom - desired.top, flags);
+        if (SetWindowPos(session.terminal, bringToTop ? HWND_TOP : nullptr, desired.left, desired.top,
+            desired.right - desired.left, desired.bottom - desired.top, flags))
+            session.frameRefreshPending = false;
     }
 
     bool Detach(Session &session)
@@ -1820,6 +1839,7 @@ class App
         if (!IsSessionTerminal(session))
         {
             session.attached = false;
+            session.frameRefreshPending = false;
             return true;
         }
 
@@ -1829,7 +1849,7 @@ class App
         HWND previousParent = SetParent(session.terminal, session.originalParent);
         if (!previousParent && GetLastError() != ERROR_SUCCESS)
         {
-            ShowWindowAsync(session.terminal, SW_SHOW);
+            if (CurrentSession() == &session) ShowWindowAsync(session.terminal, SW_SHOW);
             return false;
         }
         constexpr LONG_PTR styleMask = WS_POPUP | WS_CHILD | WS_CLIPSIBLINGS;
@@ -1864,13 +1884,22 @@ class App
             bool rollbackValues = (GetWindowLongPtrW(session.terminal, GWL_STYLE) & WS_CHILD) != 0 &&
                 (GetWindowLongPtrW(session.terminal, GWL_EXSTYLE) & extendedStyleMask) == 0;
             session.attached = rollbackStyle && rollbackParent && rollbackValues;
-            if (session.attached) PositionEmbedded(session, true, true);
-            else session.attachFailed = true;
-            ShowWindowAsync(session.terminal, SW_SHOW);
+            if (session.attached)
+            {
+                session.frameRefreshPending = true;
+                if (CurrentSession() == &session) PositionEmbedded(session, true);
+            }
+            else
+            {
+                session.frameRefreshPending = false;
+                session.attachFailed = true;
+                ShowWindowAsync(session.terminal, SW_SHOW);
+            }
             return false;
         }
         ShowWindowAsync(session.terminal, SW_SHOW);
         session.attached = false;
+        session.frameRefreshPending = false;
         return true;
     }
 
@@ -1882,13 +1911,14 @@ class App
         return detached;
     }
 
-    void Layout(bool refreshFrame = false, const SIZE *targetSize = nullptr)
+    void Layout(const SIZE *targetSize = nullptr)
     {
-        if (!frame_ || !tabs_ || !page_ || !status_) return;
+        if (!tabs_ || !page_ || !status_) return;
         RECT client{};
-        if (!targetSize && !GetClientRect(frame_, &client)) return;
+        if (!targetSize && !GetFrameClient(client)) return;
         int width = targetSize ? targetSize->cx : client.right;
         int height = targetSize ? targetSize->cy : client.bottom;
+        if (width <= 0 || height <= 0) return;
         UINT dpi = GetDpiForWindow(frame_);
         int gap = MulDiv(6, dpi, USER_DEFAULT_SCREEN_DPI);
         int buttonPadding = MulDiv(24, dpi, USER_DEFAULT_SCREEN_DPI);
@@ -1933,9 +1963,8 @@ class App
             SIZE target{page.right - page.left, page.bottom - page.top};
             if (!session || !session->attached || !IsSessionTerminal(*session) ||
                 !GetClientRect(page_, &current) || target.cx <= current.right)
-                return false;
-            PositionEmbedded(*session, false, refreshFrame, &target);
-            return true;
+                return;
+            PositionEmbedded(*session, false, &target);
         };
 
         // Give the terminal the fullscreen client area except for its host-owned scrollbar strip.
@@ -1951,9 +1980,9 @@ class App
                 static_cast<int>(text.cy) + MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI));
             move(fullscreenExit_, std::max(0L, page.right - buttonWidth - gap), 0,
                 buttonWidth, buttonHeight, true);
-            bool terminalPrepositioned = prepositionTerminal(page);
+            prepositionTerminal(page);
             commit();
-            LayoutChildren(terminalPrepositioned ? false : refreshFrame);
+            LayoutChildren();
             return;
         }
 
@@ -1997,14 +2026,15 @@ class App
         TabCtrl_AdjustRect(tabs_, FALSE, &display);
         OffsetRect(&display, 0, connectHeight);
         display.right = std::max(display.left, display.right - scrollbarWidth);
+        display.bottom = std::max(display.top, display.bottom);
         // Raise the page before its scrollbar so moving the scrollbar cannot leave the page behind the tabs.
         move(page_, display.left, display.top, display.right - display.left, display.bottom - display.top, true);
         moveScrollbar(display, HWND_TOP);
-        bool terminalPrepositioned = prepositionTerminal(display);
+        prepositionTerminal(display);
         commit();
         if (!targetSize) EnsureActiveTabVisible();
         LayoutStatusParts(width);
-        LayoutChildren(terminalPrepositioned ? false : refreshFrame);
+        LayoutChildren();
     }
 
     void PaintMenuSeparator()
@@ -2076,7 +2106,7 @@ class App
         }
     }
 
-    void LayoutChildren(bool refreshFrame = false)
+    void LayoutChildren()
     {
         // Hide inactive terminals before positioning the selected terminal and scrollbar.
         if (!page_) return;
@@ -2086,7 +2116,7 @@ class App
             if (!session.attached || !IsSessionTerminal(session)) continue;
             if (&session != active) ShowWindowAsync(session.terminal, SW_HIDE);
         }
-        if (active && active->attached && IsSessionTerminal(*active)) PositionEmbedded(*active, true, refreshFrame);
+        if (active && active->attached && IsSessionTerminal(*active)) PositionEmbedded(*active, true);
         SyncScrollbar();
     }
 
